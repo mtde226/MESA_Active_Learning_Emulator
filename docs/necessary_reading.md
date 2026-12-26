@@ -4,6 +4,8 @@ Companion to the ALE code (`ale/`) and the design doc (`docs/active_learning_des
 
 Updated 15 Dec 2026: fixes to random seeds and realisations (NR-10, NR-14, NR-23, NR-38), pathwise Gaussian-process realisations (NR-43), and Part 2 items 12–14.
 
+Updated 26 Dec 2026: Hamiltonian Monte Carlo sampler (NR-44), differentiable neural-network predictions (NR-45) and Part 2 items 15–18.
+
 Every place in the code where we discussed methodology carries a comment of the form
 
     # Methodology [NR-xx] (discussed): ... See docs/necessary_reading.md.
@@ -423,6 +425,31 @@ Part 1 lists each key: where it is in the code, what was discussed or decided, a
   - Wilson, J. T., Borovitskiy, V., Terenin, A., Mostowsky, P. & Deisenroth, M. P. (2021). Pathwise conditioning of Gaussian processes. *JMLR* 22(105), 1–47. https://jmlr.org/papers/v22/20-1260.html [verified]
   - Rahimi, A. & Recht, B. (2007). Random features for large-scale kernel machines. *NeurIPS* 20, 1177–1184. https://papers.nips.cc/paper/3182-random-features-for-large-scale-kernel-machines [verified]
 
+### NR-44 Hamiltonian Monte Carlo (fixed trajectory length)
+- **Code:** `active.samplers.HMCSampler`, `active.samplers.gradient_error`.
+- **Discussed:**
+  - Added after the toy problems showed the limits of the existing samplers: with one pair, the stretch move mixed slowly on a narrow ridge pressed against a prior limit (τ ≈ 500); with many pairs, Metropolis-within-Gibbs mixed slowly because the shared coefficients and the pairs' parameters are strongly coupled and were updated in turn (τ ≈ 350–650 at 10–100 pairs). HMC moves every parameter together along the gradient.
+  - Fixed trajectory length (a set number of leapfrog steps) rather than NUTS, so that all chains stay in lockstep and every leapfrog step evaluates all chains' gradients in one batched call. NUTS chains build trees of different depths and cannot share batches without a lockstep scheme; NUTS may follow if tuning the trajectory length proves troublesome.
+  - The sampler works in the unit box like the others but moves in u = logit(x), with the Jacobian, so prior limits become infinitely distant instead of walls; points rounded onto the box's faces count as −∞ without calling the target.
+  - Warm-up: step size by dual averaging to a target mean acceptance probability (0.8), starting from Hoffman & Gelman's step-size search; mass matrix (diagonal or dense) estimated in Stan's expanding windows (75 / 25, 50, 100, … / 50 iterations), pooled over chains; the step size is reset after each mass update.
+  - The target supplies its own gradient (numpy in, numpy out); `gradient_error` checks it against finite differences. Random forests are unsuitable (zero gradient almost everywhere), as is the CMD likelihood.
+  - The adaptation state and the exact current position are kept on the sampler, so a run continued from its last points equals one longer run, and `state()` / `set_state()` resume exactly (for saving progress).
+- **References:**
+  - Neal, R. M. (2011). MCMC using Hamiltonian dynamics. In *Handbook of Markov Chain Monte Carlo* (eds. Brooks, Gelman, Jones & Meng), Chapman & Hall/CRC, ch. 5, 113–162. https://arxiv.org/abs/1206.1901 [verified]
+  - Hoffman, M. D. & Gelman, A. (2014). The No-U-Turn Sampler: adaptively setting path lengths in Hamiltonian Monte Carlo. *JMLR* 15(47), 1593–1623. https://jmlr.org/papers/v15/hoffman14a.html [verified]
+  - Betancourt, M. (2017). A conceptual introduction to Hamiltonian Monte Carlo. arXiv:1701.02434. https://arxiv.org/abs/1701.02434 [verified]
+  - Stan Development Team. *Stan Reference Manual*, "HMC algorithm parameters" (adaptation windows, dual-averaging settings, step-size jitter). https://mc-stan.org/docs/2_25/reference-manual/hmc-algorithm-parameters.html [verified]
+
+### NR-45 Differentiable neural-network predictions
+- **Code:** `Emulator.torch_predictions`, `EmulatorComponent.torch_predictions`, `algorithms.neural` (`torch_moments`, `torch_samples`), `ParameterSet.encode_torch`.
+- **Discussed:**
+  - HMC (NR-44) needs the gradient of the log posterior with respect to the parameters, and so of the emulator's predictions with respect to its inputs. These functions give the same predictions as `class_predictions` (mean, calibrated standard deviation, covariance, coherent samples) as PyTorch tensors, so autograd supplies the gradient.
+  - The dropout masks are fixed by the same seeds as the numpy path, so a prediction is a deterministic, smooth function of the inputs, and the samples are the same coherent realisations (NR-40's realisation seed).
+  - Only one neural-network component without a classifier or split: a classifier's hard assignment has no useful gradient (boundaries need their own treatment), and random forests have no gradient. Both raise an error.
+  - The networks run in single precision, as in the numpy path, so values carry rounding of about 10⁻⁷ relative; finite-difference checks need steps of about 10⁻³ in unit-box coordinates.
+- **References:**
+  - Paszke, A. et al. (2019). PyTorch: an imperative style, high-performance deep learning library. *NeurIPS* 32. https://arxiv.org/abs/1912.01703 [verified]
+
 ---
 
 ## Part 2 — Deviations and assumptions in the code to review
@@ -441,6 +468,11 @@ Part 1 lists each key: where it is in the code, what was discussed or decided, a
 12. **Variance correction of pathwise GP realisations (NR-43).** Rescaling each realisation's deviation to the predictive variance is my addition to the published method. It makes the marginal variances exact; the correlations between points remain those of the random-feature construction.
 13. **Seeds (NR-10, NR-23).** An unseeded model draws its seed at construction; the candidate chain's round seed is derived from `random_state` (0 when it is `None`) and the round number. These are my choices.
 14. **Ill-conditioned exact GPs (NR-43).** With the default `jitter = 1e-8` and very long fitted length scales, realisations change slightly with the rest of the batch: about 0.1% of the predictive std for typical points, up to a few per cent for nearly identical inputs. scikit-learn's own predictions show the same effect at about 0.1%; it comes from the conditioning of the fit. A larger jitter (e.g. 1e-6) reduces it by more than an order of magnitude; the default is unchanged.
+
+15. **One step size and mass matrix for all HMC chains (NR-44).** Stan adapts each chain separately; here the chains share them (the mass matrix from their pooled draws), which keeps them in lockstep for batched evaluation. If chains start in different modes, the shared adaptation is a compromise between them.
+16. **HMC constants (NR-44).** The covariance regularisation (n/(n+5) Σ̂ + 10⁻³·5/(n+5) I) follows Stan's from memory, not checked against its source. The divergence threshold (energy error > 1000) is Stan's convention. The step-size jitter defaults to ±20%, whereas Stan's default is no jitter: my choice, against periodic trajectories with a fixed length.
+17. **Logit coordinates for every parameter (NR-44).** Every unit-box coordinate is mapped through the logit, including parameters whose prior is broad and far from the box's limits. This is harmless where the density is negligible near the limits, but it changes the geometry the mass matrix has to learn, compared with sampling those parameters directly.
+18. **Single precision in the differentiable predictions (NR-45).** The networks' float32 arithmetic is kept so HMC and the other samplers see the same emulator; the gradient is exact for that float32 function, but the log posterior carries rounding noise of order 10⁻⁶ at |log p| ≈ 10³. This is far below HMC's energy errors, but would matter for a method needing very precise differences of the log posterior.
 
 ---
 

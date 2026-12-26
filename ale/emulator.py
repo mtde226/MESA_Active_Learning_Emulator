@@ -876,6 +876,20 @@ class Emulator:
                 out.samples[:s, rows] = part["samples"][:s]
         return out
 
+    def torch_predictions(self, values, coverage: Optional[float] = None, n_samples: int = 0, rng=0) -> dict:
+        """
+        Differentiable class_predictions (see EmulatorComponent.torch_predictions) for an
+        emulator with one component and no split_by: values is a PyTorch tensor (n,
+        n_inputs) in the emulator's input order; the results are tensors with gradients.
+        """
+        if self.split_by or len(self.components) != 1:
+            raise NotImplementedError("Differentiable predictions need an emulator with one component and no "
+                                      "split_by.")
+        component = next(iter(self.components.values()))
+        if list(component.inputs.names) != list(self.inputs.names):
+            raise NotImplementedError("Differentiable predictions need the component's inputs in the emulator's order.")
+        return component.torch_predictions(values, coverage, n_samples, rng)
+
     def mixture(self, values, accepted=None, cutoff: float = MIN_EXPERT_PROBABILITY,
                 coverage: Optional[float] = None, covariance: bool = False, warn: bool = True) -> MixturePrediction:
         """

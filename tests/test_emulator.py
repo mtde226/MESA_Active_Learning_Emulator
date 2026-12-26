@@ -410,3 +410,83 @@ class TestMixture:
         assert not mix.has_prediction[0] and mix.kept_probability[0] < 0.5
         assert mix.has_prediction[1] and mix.kept_probability[1] > 0.5
         assert not mix.has_prediction[2] and mix.kept_probability[2] == 0 and np.isnan(mix.mean[2]).all()
+
+
+# ----------------------------------------------------------------------
+# Differentiable predictions (for gradient-based samplers)
+# ----------------------------------------------------------------------
+
+class TestTorchPredictions:
+    INPUTS = ParameterSet([Parameter("mass", 0.5, 5.0, log_space=True), Parameter("age", 0.0, 1.0)])
+    OUTPUTS = OutputSet([Output("logL"), Output("R", log_space=True)])
+
+    @staticmethod
+    def frame(n, seed):
+        rng = np.random.default_rng(seed)
+        m, a = np.exp(rng.uniform(np.log(0.5), np.log(5.0), n)), rng.random(n)
+        return pd.DataFrame({"mass": m, "age": a, "logL": 3.5 * np.log10(m) + a, "R": m ** 0.8 * (1 + 0.3 * a),
+                             "run": [f"r{i}" for i in range(n)]})
+
+    @pytest.fixture(scope="class")
+    def nn_emulator(self):
+        spec = ModelSpec("neural_network", n_members=3, options={"hidden": [16, 16], "dropout": 0.2,
+                                                                  "max_epochs": 40, "device": "cpu"})
+        em = Emulator(self.INPUTS, self.OUTPUTS, run_id="run", regressor=spec, classifier=None,
+                      component_options={"min_runs": 5}, random_state=0)
+        em.add_data(self.frame(300, 1))
+        return em.train()
+
+    def points(self):
+        rng = np.random.default_rng(5)
+        return np.column_stack([np.exp(rng.uniform(np.log(0.6), np.log(4.5), 20)), rng.uniform(0.05, 0.95, 20)])
+
+    @pytest.mark.parametrize("coverage", [None, 0.95])
+    def test_match_class_predictions(self, nn_emulator, coverage):
+        torch = pytest.importorskip("torch")
+        X = self.points()
+        cp = nn_emulator.class_predictions(X, coverage=coverage, covariance=True, n_samples=12, rng=7, warn=False)
+        tp = nn_emulator.torch_predictions(torch.tensor(X), coverage=coverage, n_samples=12, rng=7)
+        assert np.allclose(tp["mean"].detach().numpy(), cp.mean[:, 0], rtol=1e-5, atol=1e-6)
+        assert np.allclose(tp["std"].detach().numpy(), cp.std[:, 0], rtol=1e-5, atol=1e-7)
+        assert np.allclose(tp["covariance"].detach().numpy(), cp.covariance[:, 0], rtol=1e-5, atol=1e-8)
+        assert np.allclose(tp["samples"].detach().numpy(), cp.samples[:, :, 0], rtol=1e-5, atol=1e-6)
+
+    def test_gradients_match_finite_differences(self, nn_emulator):
+        torch = pytest.importorskip("torch")
+        X = self.points()[:4]
+
+        def total(cp):
+            return cp.mean[:, 0].sum() + cp.std[:, 0].sum() + cp.samples[:, :, 0].sum()
+        x = torch.tensor(X, requires_grad=True)
+        tp = nn_emulator.torch_predictions(x, coverage=0.95, n_samples=6, rng=3)
+        (tp["mean"].sum() + tp["std"].sum() + tp["samples"].sum()).backward()
+        h, fd = 1e-3, np.zeros_like(X)
+        for i in range(X.shape[0]):
+            for j in range(X.shape[1]):
+                e = np.zeros_like(X)
+                e[i, j] = h
+                up = nn_emulator.class_predictions(X + e, coverage=0.95, n_samples=6, rng=3, warn=False)
+                down = nn_emulator.class_predictions(X - e, coverage=0.95, n_samples=6, rng=3, warn=False)
+                fd[i, j] = (total(up) - total(down)) / (2 * h)
+        assert np.allclose(x.grad.numpy(), fd, rtol=1e-2, atol=1e-2 * np.abs(fd).max())
+
+    def test_unsupported_models_raise(self):
+        torch = pytest.importorskip("torch")
+        rf = Emulator(self.INPUTS, self.OUTPUTS, run_id="run", regressor=RF, classifier=None,
+                      component_options={"min_runs": 5}, random_state=0)
+        rf.add_data(self.frame(200, 2))
+        rf.train()
+        with pytest.raises(TypeError, match="no differentiable predictions"):
+            rf.torch_predictions(torch.tensor(self.points()))
+
+    def test_classifier_and_split_raise(self, trained):
+        torch = pytest.importorskip("torch")
+        with pytest.raises(NotImplementedError):
+            trained.torch_predictions(torch.zeros((2, 3)))
+
+    def test_encode_torch_matches_encode(self):
+        torch = pytest.importorskip("torch")
+        X = self.points()
+        assert np.allclose(self.INPUTS.encode_torch(torch.tensor(X)).numpy(), self.INPUTS.encode(X))
+        with pytest.raises(TypeError):
+            INPUTS.encode_torch(torch.zeros((1, 3)))      # has a categorical parameter

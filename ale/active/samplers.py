@@ -13,6 +13,9 @@ walkers at once (one batched emulator call per step).
   ensemble at each temperature, swaps between adjacent temperatures and an
   optional adaptive ladder (Vousden, Farr & Mandel 2016). All temperatures
   are evaluated in one call.
+* HMCSampler: Hamiltonian Monte Carlo with a fixed trajectory length, chains
+  run in lockstep (one batched gradient call per leapfrog step), logit
+  coordinates, adaptive step size and mass matrix. Needs gradients.
 * SMC: tempered sequential Monte Carlo sampler (Del Moral, Doucet & Jasra
   2006) with adaptive temperature steps and stretch-move rejuvenation.
 * SobolStream: scrambled Sobol points continuing across rounds (state saved).
@@ -250,6 +253,329 @@ class ParallelTempering:
         return {"chain": np.array(keep_x), "log_prob": np.array(keep_lp), "acceptance": accepted / max(n_steps, 1),
                 "last": x[0].copy(), "last_log_prob": lpr[0] + ll[0], "last_all": x.copy(),
                 "betas": self.betas.copy(), "swap_acceptance": self.swap_acceptance.copy()}
+
+
+# ======================================================================
+# Hamiltonian Monte Carlo (fixed trajectory length, batched chains)
+# ======================================================================
+
+def _softplus(z):
+    return np.logaddexp(0.0, z)
+
+
+def _from_logit(u):
+    """Unit-box point and log |dx/du| for unbounded coordinates u (x = logistic(u))."""
+    x = 0.5 * (1.0 + np.tanh(0.5 * u))
+    log_jac = -_softplus(-u) - _softplus(u)                         # log x(1 - x), per coordinate
+    return x, log_jac
+
+
+def _hmc_windows(n_warmup: int, init: int = 75, term: int = 50, base: int = 25) -> list:
+    """
+    The slow adaptation windows [(start, end), ...] of a warm-up of n_warmup
+    iterations, as in Stan: a first fast phase (step size only), slow windows doubling
+    from ``base`` iterations (the mass matrix is estimated at the end of each), and a
+    last fast phase. Shorter warm-ups use 15% / 10% buffers and one window.
+    """
+    n = int(n_warmup)
+    if n < 20:
+        return []
+    if init + term + base > n:
+        init, term = int(0.15 * n), int(0.1 * n)
+        base = n - init - term
+    windows, start, size = [], init, base
+    while start + size <= n - term:
+        if start + 3 * size > n - term:                           # the next (doubled) window would not fit:
+            size = n - term - start                               # stretch this one to the last fast phase
+        windows.append((start, start + size))
+        start += size
+        size *= 2
+    return windows
+
+
+# Methodology [NR-44] (discussed): fixed-length HMC with batched chains, logit coordinates,
+#   dual-averaging step size and windowed (diagonal or dense) mass matrix. See docs/necessary_reading.md.
+class HMCSampler:
+    """
+    Hamiltonian Monte Carlo with a fixed number of leapfrog steps, for C chains run
+    in lockstep (Neal 2011), so every leapfrog step evaluates all chains' gradients
+    in one batched call.
+
+    Like the other samplers it works in the unit box, but it moves in unbounded
+    coordinates u = logit(x), including the Jacobian, so the box walls are
+    infinitely far away and no proposal ever leaves the box.
+
+    Warm-up (the first ``n_warmup`` iterations, possibly over several run calls)
+    adapts a step size shared by the chains by dual averaging to a mean acceptance
+    probability of ``target_accept`` (Hoffman & Gelman 2014), and the mass matrix in
+    Stan-style windows from the chains' pooled draws (inverse mass = regularised
+    covariance in u: diagonal or dense). The adaptation state and the exact current
+    position live on the sampler: a run continued from the points the previous run
+    returned gives the same chain as one longer run, and state() / set_state() save
+    and restore everything (with the rng) for resuming. The chain returned
+    includes the warm-up iterations; discard them, as with burn-in.
+
+    Parameters
+    ----------
+    grad_log_prob : callable
+        (C, d) unit-box points -> (log density (C,), gradient (C, d) with respect to
+        the unit-box coordinates). Non-finite values reject the trajectory.
+    n_dim : int
+    n_leapfrog : int, optional
+        Leapfrog steps per iteration (the fixed trajectory length). Default 20.
+    n_warmup : int, optional
+        Iterations of adaptation, counted over all run calls. Default 1000; 0 keeps
+        the given step size and mass.
+    mass : {"diag", "dense"}, optional
+        Mass-matrix adaptation. Default "diag".
+    step_size : float, optional
+        Starting step size (replaced by a search at the start of warm-up). Default 0.1.
+    target_accept : float, optional
+        Default 0.8.
+    jitter : float, optional
+        Each iteration's step size is multiplied by a uniform factor in
+        [1 - jitter, 1 + jitter], against periodic trajectories. Default 0.2.
+    max_energy_error : float, optional
+        A trajectory whose energy error exceeds this is counted as divergent. Default 1000.
+    rng : seed or Generator
+    """
+
+    def __init__(self, grad_log_prob: Callable, n_dim: int, n_leapfrog: int = 20, n_warmup: int = 1000,
+                 mass: str = "diag", step_size: float = 0.1, target_accept: float = 0.8, jitter: float = 0.2,
+                 max_energy_error: float = 1000.0, rng=None):
+        if mass not in ("diag", "dense"):
+            raise ValueError("mass must be 'diag' or 'dense'.")
+        if int(n_leapfrog) < 1:
+            raise ValueError("n_leapfrog must be at least 1.")
+        if not 0 < float(target_accept) < 1:
+            raise ValueError("target_accept must be between 0 and 1.")
+        if not 0 <= float(jitter) < 1:
+            raise ValueError("jitter must be in [0, 1).")
+        if not float(step_size) > 0:
+            raise ValueError("step_size must be positive.")
+        self.grad_log_prob, self.n_dim = grad_log_prob, int(n_dim)
+        self.n_leapfrog, self.n_warmup, self.mass = int(n_leapfrog), max(int(n_warmup), 0), mass
+        self.target_accept, self.jitter = float(target_accept), float(jitter)
+        self.max_energy_error = float(max_energy_error)
+        self.rng = np.random.default_rng(rng)
+        d = self.n_dim
+        self.step_size = float(step_size)
+        self._set_inv_mass(np.ones(d) if mass == "diag" else np.eye(d))
+        self.t = 0                                                   # iterations done (all run calls)
+        self._windows = _hmc_windows(self.n_warmup)
+        self._reset_dual_averaging(self.step_size)
+        self._reset_window()
+        self._searched = self.n_warmup == 0
+        self._position = None          # (x, u, lp, grad, lp_x) after the last run, to continue exactly
+
+    # -- adaptation state ---------------------------------------------------
+    def _set_inv_mass(self, inv_mass):
+        """Set the inverse mass (and, for a dense one, its Cholesky factor, used for the momenta)."""
+        self.inv_mass = np.array(inv_mass, dtype=float)
+        self._chol = np.linalg.cholesky(self.inv_mass) if self.mass == "dense" else None
+
+    def _reset_dual_averaging(self, eps):
+        self._da = {"mu": math.log(10.0 * eps), "h_bar": 0.0, "log_eps_bar": 0.0, "m": 0}
+
+    def _reset_window(self):
+        d = self.n_dim
+        self._win = {"n": 0, "mean": np.zeros(d), "m2": np.zeros(d) if self.mass == "diag" else np.zeros((d, d))}
+
+    def state(self) -> dict:
+        """Everything needed to resume (with the rng): step size, mass, counters and adaptation sums."""
+        return {"step_size": self.step_size, "inv_mass": self.inv_mass.copy(), "t": self.t,
+                "da": dict(self._da), "win": {k: (v.copy() if isinstance(v, np.ndarray) else v)
+                                              for k, v in self._win.items()},
+                "searched": self._searched, "rng": self.rng.bit_generator.state,
+                "position": None if self._position is None else tuple(a.copy() for a in self._position)}
+
+    def set_state(self, state: dict):
+        self.step_size, self.t = float(state["step_size"]), int(state["t"])
+        self._set_inv_mass(state["inv_mass"])
+        self._da = dict(state["da"])
+        self._win = {k: (np.array(v) if isinstance(v, np.ndarray) else v) for k, v in state["win"].items()}
+        self._searched = bool(state["searched"])
+        self.rng.bit_generator.state = state["rng"]
+        pos = state.get("position")
+        self._position = None if pos is None else tuple(np.array(a) for a in pos)
+
+    # -- the target in unbounded coordinates --------------------------------
+    def _target(self, u):
+        """log p(u) and its gradient for (C, d) unbounded points (non-finite where invalid)."""
+        x, log_jac = _from_logit(u)
+        # points rounded onto the box's faces (huge |u|) are -inf, without calling the target
+        lp, grad = np.full(u.shape[0], -np.inf), np.zeros(u.shape)
+        ok = np.all((x > 0.0) & (x < 1.0) & np.isfinite(u), axis=1)
+        if ok.any():
+            a, b = self.grad_log_prob(x[ok])
+            lp[ok] = np.asarray(a, dtype=float).reshape(-1)
+            grad[ok] = np.asarray(b, dtype=float).reshape(-1, u.shape[1])
+        dxdu = x * (1.0 - x)
+        with np.errstate(invalid="ignore", over="ignore"):
+            lp_u = lp + log_jac.sum(axis=1)
+            grad_u = grad * dxdu + (1.0 - 2.0 * x)
+        bad = ~np.isfinite(lp_u) | ~np.all(np.isfinite(grad_u), axis=1)
+        lp_u[bad] = -np.inf
+        grad_u[bad] = 0.0
+        return lp_u, grad_u, np.where(np.isfinite(lp), lp, -np.inf)
+
+    # -- momentum and kinetic energy for the current mass matrix -------------
+    def _momentum(self, C):
+        z = self.rng.standard_normal((C, self.n_dim))
+        if self.mass == "diag":
+            return z / np.sqrt(self.inv_mass)
+        return np.linalg.solve(self._chol.T, z.T).T                    # inv_mass = L L^T, so M = L^-T L^-1
+
+    def _velocity(self, p):
+        return p * self.inv_mass if self.mass == "diag" else p @ self.inv_mass
+
+    def _kinetic(self, p):
+        return 0.5 * np.sum(p * self._velocity(p), axis=1)
+
+    # -- one iteration --------------------------------------------------------
+    def _trajectory(self, u, lp, grad, eps):
+        """Leapfrog from (u, lp, grad); returns proposal, its lp, grad, x-space lp and energy error."""
+        p0 = self._momentum(u.shape[0])
+        h0 = -lp + self._kinetic(p0)
+        un, g, p = u.copy(), grad.copy(), p0.copy()
+        lp_new, lp_x = lp, None
+        for _ in range(self.n_leapfrog):
+            p = p + 0.5 * eps * g
+            un = un + eps * self._velocity(p)
+            lp_new, g, lp_x = self._target(un)
+            p = p + 0.5 * eps * g
+        with np.errstate(invalid="ignore", over="ignore"):
+            dh = (-lp_new + self._kinetic(p)) - h0                     # energy error; accept prob min(1, e^-dh)
+        dh = np.where(np.isfinite(dh), dh, np.inf)
+        return un, lp_new, g, lp_x, dh
+
+    def _find_step_size(self, u, lp, grad):
+        """Hoffman & Gelman (2014, Algorithm 4), on the chains' mean acceptance of one leapfrog step."""
+        saved, self.n_leapfrog = self.n_leapfrog, 1
+        eps = self.step_size
+        try:
+            def accept(e):
+                _, _, _, _, dh = self._trajectory(u, lp, grad, e)
+                return float(np.mean(np.exp(-np.minimum(dh, 50.0))))
+            a = accept(eps)
+            direction = 1.0 if a > 0.5 else -1.0
+            for _ in range(60):
+                new = eps * 2.0 ** direction
+                a = accept(new)
+                if (direction > 0 and a < 0.5) or (direction < 0 and a > 0.5):
+                    eps = new if direction < 0 else eps
+                    break
+                eps = new
+        finally:
+            self.n_leapfrog = saved
+        return float(eps)
+
+    def _adapt(self, accept_prob, u_draws):
+        """Dual averaging of the step size; windowed mass matrix (iteration self.t of the warm-up)."""
+        da = self._da
+        da["m"] += 1
+        m = da["m"]
+        gamma, t0, kappa = 0.05, 10.0, 0.75
+        da["h_bar"] = (1.0 - 1.0 / (m + t0)) * da["h_bar"] + (self.target_accept - accept_prob) / (m + t0)
+        log_eps = da["mu"] - math.sqrt(m) / gamma * da["h_bar"]
+        w = m ** (-kappa)
+        da["log_eps_bar"] = w * log_eps + (1.0 - w) * da["log_eps_bar"]
+        self.step_size = math.exp(log_eps)
+        # mass matrix: accumulate inside a slow window, update at its end (Welford, pooled over chains)
+        window = next(((lo, hi) for lo, hi in self._windows if lo <= self.t < hi), None)
+        if window is not None:
+            win = self._win
+            for row in u_draws:
+                win["n"] += 1
+                delta = row - win["mean"]
+                win["mean"] = win["mean"] + delta / win["n"]
+                if self.mass == "diag":
+                    win["m2"] = win["m2"] + delta * (row - win["mean"])
+                else:
+                    win["m2"] = win["m2"] + np.outer(delta, row - win["mean"])
+            if self.t + 1 == window[1] and win["n"] > 2:
+                n = win["n"]
+                cov = win["m2"] / (n - 1)
+                shrink = 1e-3 * 5.0 / (n + 5.0)
+                if self.mass == "diag":
+                    self._set_inv_mass(n / (n + 5.0) * cov + shrink)
+                else:
+                    self._set_inv_mass(n / (n + 5.0) * cov + shrink * np.eye(self.n_dim))
+                self._reset_window()
+                self._reset_dual_averaging(self.step_size)
+        if self.t + 1 == self.n_warmup:                               # end of warm-up: final step size
+            self.step_size = math.exp(da["log_eps_bar"])
+
+    def run(self, x0, n_steps: int, thin: int = 1) -> dict:
+        """
+        Run C chains from x0 (C, d) inside the unit box. Iterations still within the
+        first n_warmup (counted over all calls) adapt the step size and mass.
+        Returns {"chain": (n_kept, C, d), "log_prob": (n_kept, C), "acceptance": (C,)
+        fraction accepted, "accept_prob": (C,) mean acceptance probability,
+        "divergences": (C,) counts, "last": (C, d), "last_log_prob": (C,),
+        "step_size": float, "inv_mass": array}.
+        """
+        x = np.array(x0, dtype=float)
+        if x.ndim != 2 or x.shape[1] != self.n_dim:
+            raise ValueError(f"x0 must be (n_chains, {self.n_dim}).")
+        if not np.all((x > 0.0) & (x < 1.0)):
+            raise ValueError("HMC starting points must lie strictly inside the unit box.")
+        C = x.shape[0]
+        pos = self._position
+        if pos is not None and pos[0].shape == x.shape and np.array_equal(pos[0], x):
+            # continuing from the last run's end: reuse its exact unbounded position (converting the
+            # returned unit-box points back would not be exact, and the chain would drift)
+            u, lp, grad, lp_x = (a.copy() for a in pos[1:])
+        else:
+            u = np.log(x) - np.log1p(-x)
+            lp, grad, lp_x = self._target(u)
+        if not np.all(np.isfinite(lp)):
+            raise ValueError("The target is not finite at every starting point.")
+        if not self._searched and self.t < self.n_warmup:
+            self.step_size = self._find_step_size(u, lp, grad)
+            self._reset_dual_averaging(self.step_size)
+            self._searched = True
+        keep_x, keep_lp = [], []
+        accepted, acc_prob, divergent = np.zeros(C), np.zeros(C), np.zeros(C)
+        for i in range(int(n_steps)):
+            eps = self.step_size * (1.0 + self.jitter * (2.0 * self.rng.random() - 1.0))
+            un, lp_new, g_new, lp_x_new, dh = self._trajectory(u, lp, grad, eps)
+            prob = np.exp(-np.maximum(dh, 0.0))
+            take = self.rng.random(C) < prob
+            u[take], lp[take], grad[take], lp_x[take] = un[take], lp_new[take], g_new[take], lp_x_new[take]
+            accepted += take
+            acc_prob += prob
+            divergent += dh > self.max_energy_error
+            if self.t < self.n_warmup:
+                self._adapt(float(prob.mean()), u)
+            self.t += 1
+            if (i + 1) % thin == 0:
+                keep_x.append(_from_logit(u)[0])
+                keep_lp.append(lp_x.copy())
+        n = max(int(n_steps), 1)
+        last = _from_logit(u)[0]
+        self._position = (last.copy(), u.copy(), lp.copy(), grad.copy(), lp_x.copy())
+        return {"chain": np.array(keep_x), "log_prob": np.array(keep_lp), "acceptance": accepted / n,
+                "accept_prob": acc_prob / n, "divergences": divergent, "last": last,
+                "last_log_prob": lp_x.copy(), "step_size": self.step_size, "inv_mass": self.inv_mass.copy()}
+
+
+def gradient_error(grad_log_prob: Callable, x, h: float = 1e-6) -> float:
+    """
+    Largest relative difference between grad_log_prob's gradient and central finite
+    differences at the points x (C, d) inside the unit box: a check for hand-made or
+    autodiff gradients before running HMC.
+    """
+    x = np.array(x, dtype=float)
+    _, g = grad_log_prob(x)
+    g = np.asarray(g, dtype=float)
+    fd = np.empty_like(x)
+    for j in range(x.shape[1]):
+        e = np.zeros_like(x)
+        e[:, j] = h
+        fd[:, j] = (np.asarray(grad_log_prob(x + e)[0]) - np.asarray(grad_log_prob(x - e)[0])) / (2 * h)
+    scale = np.maximum(np.abs(fd), 1.0)
+    return float(np.max(np.abs(g - fd) / scale))
 
 
 # ======================================================================

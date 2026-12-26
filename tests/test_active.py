@@ -8,10 +8,10 @@ import pandas as pd
 import pytest
 
 from ale import Emulator, ModelSpec, Output, OutputSet, Parameter, ParameterSet
-from ale.active import (ActiveLearning, Observations, ParallelTempering, SMC, SobolStream, StretchSampler,
-                        Thresholds, autocorrelation_time, class_metrics, classification_scores,
-                        classification_target, gap_filling, maximin_lhs, power_mean, split_fraction, thin_track,
-                        wilson_interval)
+from ale.active import (ActiveLearning, HMCSampler, Observations, ParallelTempering, SMC, SobolStream,
+                        StretchSampler, Thresholds, autocorrelation_time, class_metrics, classification_scores,
+                        classification_target, gap_filling, gradient_error, maximin_lhs, power_mean, split_fraction,
+                        split_rhat, thin_track, wilson_interval)
 from ale.active import scores as sc
 from ale.active import selection as sel
 from ale.active.targets import learning_curve_forecast, regression_statistic
@@ -192,6 +192,101 @@ class TestSamplers:
         out = SMC(self._bimodal, lambda n: np.random.default_rng(3).random((n, 2)), 2, rng=0).run(2000)
         assert 0.35 < (out["particles"][:, 0] > 0.5).mean() < 0.65
         assert out["log_evidence"] == pytest.approx(math.log(2 * 2 * math.pi * 0.03 ** 2), abs=0.15)
+
+    # --- HMC ---------------------------------------------------------------
+    @staticmethod
+    def _gaussian(mu, cov):
+        prec = np.linalg.inv(cov)
+
+        def f(x):
+            r = x - mu
+            return -0.5 * np.einsum("ij,jk,ik->i", r, prec, r), -(r @ prec)
+        return f
+
+    @staticmethod
+    def _correlated(d, seed):
+        rng = np.random.default_rng(seed)
+        q, _ = np.linalg.qr(rng.normal(size=(d, d)))
+        cov = q @ np.diag(np.geomspace(0.002, 0.08, d) ** 2) @ q.T     # 40x range of scales, rotated
+        return np.full(d, 0.5), cov
+
+    @pytest.mark.parametrize("mass", ["diag", "dense"])
+    def test_hmc_recovers_correlated_gaussian(self, mass):
+        mu, cov = self._correlated(5, 0)
+        s = HMCSampler(self._gaussian(mu, cov), 5, n_warmup=1000, mass=mass, rng=1)
+        warm = s.run(mu + 0.01 * np.random.default_rng(2).normal(size=(4, 5)), 1000)
+        r = s.run(warm["last"], 2000)
+        chain, flat = r["chain"], r["chain"].reshape(-1, 5)
+        n_eff = chain.shape[0] * chain.shape[1] / autocorrelation_time(chain).max()
+        assert n_eff > 1000
+        sd = np.sqrt(np.diag(cov))
+        assert np.all(np.abs(flat.mean(0) - mu) < 5 * sd / np.sqrt(n_eff))
+        assert np.allclose(np.cov(flat.T), cov, atol=0.15 * np.abs(cov).max())
+        assert np.nanmax(split_rhat(chain)) < 1.01
+        assert r["divergences"].sum() == 0
+        assert 0.6 < r["accept_prob"].mean() < 0.99
+
+    def test_hmc_dense_mass_learns_correlation(self):
+        mu, cov = np.full(2, 0.5), 0.05 ** 2 * np.array([[1.0, 0.995], [0.995, 1.0]])
+        taus = {}
+        for mass in ("diag", "dense"):
+            s = HMCSampler(self._gaussian(mu, cov), 2, n_leapfrog=10, mass=mass, rng=3)
+            r = s.run(s.run(np.full((4, 2), 0.5), 1000)["last"], 2000)
+            taus[mass] = autocorrelation_time(r["chain"]).max()
+        assert taus["dense"] < 0.5 * taus["diag"]
+
+    def test_hmc_density_against_the_wall(self):
+        a, b = 1.2, 6.0       # Beta(1.2, 6) per coordinate: most mass close to x = 0
+
+        def beta(x):
+            return ((a - 1) * np.log(x) + (b - 1) * np.log1p(-x)).sum(1), (a - 1) / x - (b - 1) / (1 - x)
+        s = HMCSampler(beta, 3, n_leapfrog=10, rng=2)
+        r = s.run(s.run(np.full((4, 3), 0.2), 1000)["last"], 4000)
+        flat = r["chain"].reshape(-1, 3)
+        assert np.allclose(flat.mean(0), a / (a + b), atol=0.005)
+        assert np.allclose(flat.var(0), a * b / ((a + b) ** 2 * (a + b + 1)), rtol=0.1)
+        assert np.all((r["chain"] > 0) & (r["chain"] < 1))
+
+    def test_hmc_target_only_sees_the_inside_of_the_box(self):
+        seen = []
+
+        def f(x):
+            seen.append(x.copy())
+            return -0.5 * ((x - 0.01) ** 2 / 1e-4).sum(1), -(x - 0.01) / 1e-4
+        s = HMCSampler(f, 2, n_warmup=200, rng=0)
+        s.run(np.full((3, 2), 0.02), 300)
+        allx = np.concatenate(seen)
+        assert np.all((allx > 0) & (allx < 1))
+
+    def test_hmc_split_runs_and_resume_give_the_same_chain(self):
+        mu, cov = self._correlated(3, 4)
+        x0 = np.full((4, 3), 0.5)
+        whole = HMCSampler(self._gaussian(mu, cov), 3, n_warmup=300, mass="dense", rng=5).run(x0, 600)
+        s = HMCSampler(self._gaussian(mu, cov), 3, n_warmup=300, mass="dense", rng=5)
+        first = s.run(x0, 250)                                    # stops inside the warm-up
+        saved = s.state()
+        second = s.run(first["last"], 350)
+        assert np.array_equal(np.concatenate([first["chain"], second["chain"]]), whole["chain"])
+        resumed = HMCSampler(self._gaussian(mu, cov), 3, n_warmup=300, mass="dense", rng=99)
+        resumed.set_state(saved)
+        assert np.array_equal(resumed.run(first["last"], 350)["chain"], second["chain"])
+
+    def test_hmc_input_checks(self):
+        f = self._gaussian(np.full(2, 0.5), 0.01 * np.eye(2))
+        with pytest.raises(ValueError):
+            HMCSampler(f, 2, mass="full")
+        with pytest.raises(ValueError):
+            HMCSampler(f, 2).run(np.array([[0.0, 0.5]]), 5)       # on the wall
+        with pytest.raises(ValueError):
+            HMCSampler(f, 2).run(np.full((2, 3), 0.5), 5)         # wrong dimension
+        with pytest.raises(ValueError):
+            HMCSampler(lambda x: (np.full(len(x), -np.inf), np.zeros_like(x)), 2).run(np.full((2, 2), 0.5), 5)
+
+    def test_gradient_error_detects_a_wrong_gradient(self):
+        f = self._gaussian(np.full(2, 0.5), 0.01 * np.eye(2))
+        x = np.random.default_rng(0).uniform(0.3, 0.7, (5, 2))
+        assert gradient_error(f, x) < 1e-6
+        assert gradient_error(lambda z: (f(z)[0], 2 * f(z)[1]), x) > 0.5
 
     def test_sobol_continues(self):
         s = SobolStream(3, seed=1)

@@ -1690,6 +1690,51 @@ class EmulatorComponent:
         return {"classes": classes, "probabilities": probabilities, "kept": kept, "mean": mean, "std": std,
                 "covariance": cov, "samples": samples_out}
 
+    # Methodology [NR-45] (discussed): differentiable predictions for gradient-based samplers. See
+    #   docs/necessary_reading.md.
+    def torch_predictions(self, values, coverage: Optional[float] = None, n_samples: int = 0, rng=0) -> dict:
+        """
+        class_predictions for a component without a classifier, as PyTorch tensors that
+        keep gradients with respect to ``values`` (a tensor (n, n_inputs) of continuous
+        inputs): "mean", "std" (n, K), "covariance" (n, K, K) and, with n_samples > 0,
+        "samples" (S, n, K), all in the transformed space and equal to class_predictions'
+        values for its single class (to rounding). Needs a regressor with torch_moments
+        (neural_network). Components with a classifier are not supported yet.
+        """
+        import torch
+        self._require_fitted()
+        self._check_coverage(coverage)
+        if self.has_classifier:
+            raise NotImplementedError(f"{self.name}: differentiable predictions with a classifier are not "
+                                      "implemented yet.")
+        if None not in self.regressor_sets:
+            raise ValueError(f"{self.name}: no regressor.")
+        rset = self.regressor_sets[None]
+        reg = rset.regressor
+        if not hasattr(reg, "torch_moments"):
+            raise TypeError(f"{self.name}: the {type(reg).__name__} has no differentiable predictions "
+                            "(use neural_network).")
+        X = self.inputs.encode_torch(values)
+        z_mean, z_var = reg.torch_moments(X)
+        z_std = torch.sqrt(torch.clamp(z_var, min=1e-300))
+        calibration = self._pick_calibration(rset, coverage)
+        factors = torch.ones(z_mean.shape[1], dtype=torch.float64) if calibration is None else \
+            torch.as_tensor(calibration.factors, dtype=torch.float64)
+        factors = factors.to(z_mean.device)
+        scale = torch.as_tensor([s.scale for s in rset.scalings], dtype=torch.float64, device=z_mean.device)
+        offset = torch.as_tensor([s.offset for s in rset.scalings], dtype=torch.float64, device=z_mean.device)
+        mean = z_mean * scale + offset
+        std = z_std * factors * scale
+        matrix = torch.eye(mean.shape[1], dtype=torch.float64, device=mean.device) if rset.correlation is None \
+            else torch.as_tensor(rset.correlation.matrix, dtype=torch.float64, device=mean.device)
+        out = {"mean": mean, "std": std, "covariance": std[:, :, None] * matrix * std[:, None, :], "samples": None}
+        if n_samples > 0:
+            z = reg.torch_samples(X, n_samples, rng)
+            if calibration is not None:
+                z = z_mean + (z - z_mean) * factors
+            out["samples"] = z * scale + offset
+        return out
+
     def predict_samples(self, values, n_samples: int = 100, calibrated: bool = True,
                         coverage: Optional[float] = None, classes=None, rng=None, warn: bool = True) -> np.ndarray:
         """

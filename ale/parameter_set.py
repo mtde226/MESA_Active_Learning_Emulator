@@ -423,6 +423,28 @@ class ParameterSet:
         encoded = np.hstack(blocks) if blocks else np.empty((array.shape[0], 0))
         return encoded[0] if single else encoded
 
+    def encode_torch(self, values):
+        """
+        encode() for a PyTorch tensor of values (n, n_parameters), keeping gradients:
+        each continuous parameter to its unit position (log position when log-spaced).
+        Only continuous parameters can be differentiated; discrete or categorical ones
+        raise TypeError.
+        """
+        import torch
+        columns = []
+        for j, p in enumerate(self._parameters):
+            if not p.is_continuous:
+                raise TypeError(f"Parameter {p.name!r} is not continuous; only continuous parameters can be "
+                                "encoded differentiably.")
+            x = values[:, j]
+            if p.upper == p.lower:
+                columns.append(torch.full_like(x, 0.5))
+            elif p.log_space:
+                columns.append(torch.log(x / p.lower) / math.log(p.upper / p.lower))
+            else:
+                columns.append((x - p.lower) / (p.upper - p.lower))
+        return torch.stack(columns, dim=1)
+
     def snap(self, values):
         """
         Move every value to its parameter's nearest allowed value (clip

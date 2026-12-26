@@ -470,6 +470,46 @@ class NeuralNetworkRegressor(_NeuralBase, Regressor):
             return samples[0], np.zeros_like(samples[0])
         return samples.mean(axis=0), samples.var(axis=0)
 
+    # -- differentiable predictions (for gradient-based samplers) ---------------
+    # Methodology [NR-45] (discussed): the same networks, masks and seeds as predict_moments and
+    #   predict_samples, in PyTorch without no_grad, so the predictions can be differentiated with
+    #   respect to the inputs. See docs/necessary_reading.md.
+    def _torch_passes(self, x, n_passes: int, seed: int):
+        """Like _passes, as a tensor with gradients: (n_passes, n_models, n, n_out)."""
+        self._sync_device()
+        self.module.eval()
+        n_models = self.module.weights[0].shape[0]
+        xb = x.to(device=self.device, dtype=torch.float32).unsqueeze(0).expand(n_models, -1, -1)
+        if n_passes == 0:
+            return self.module(xb, None).unsqueeze(0)
+        return torch.stack([self.module(xb, self.module.dropout_masks(seed + t, self.device)) for t in range(n_passes)])
+
+    def _torch_member_outputs(self, raw):
+        """_member_outputs for tensors: (..., n_models, n, n_out) -> (..., members, n, n_outputs)."""
+        if self.single_network:
+            return raw
+        members, n = self.options["n_members"], raw.shape[-2]
+        return raw.reshape(raw.shape[:-3] + (members, self.n_outputs, n)).transpose(-1, -2)
+
+    def torch_moments(self, x):
+        """predict_moments for a tensor of encoded inputs (n, n_inputs): (mean, variance), float64 tensors."""
+        passes = self.options["mc_dropout_samples"]
+        raw = self._torch_passes(x, passes, self._seed(7))
+        samples = self._torch_member_outputs(raw).reshape((-1, x.shape[0], self.n_outputs)).double()
+        if samples.shape[0] == 1:
+            return samples[0], torch.zeros_like(samples[0])
+        return samples.mean(dim=0), samples.var(dim=0, unbiased=False)
+
+    def torch_samples(self, x, n_samples: int = 100, rng=None):
+        """predict_samples for a tensor of encoded inputs: (S, n, n_outputs) float64 tensor."""
+        members = self.options["n_members"]
+        if self.options["mc_dropout_samples"] > 0:
+            n_passes = max(1, math.ceil(n_samples / members))
+            seed = int(np.random.default_rng(rng).integers(2 ** 62))
+            out = self._torch_member_outputs(self._torch_passes(x, n_passes, seed))
+            return out.reshape((-1,) + tuple(out.shape[-2:]))[:n_samples].double()
+        return self._torch_member_outputs(self._torch_passes(x, 0, 0)[0]).double()
+
     def _state_info(self):
         return {**Regressor._state_info(self), "history": self.history, "warm_started": self.warm_started}
 
