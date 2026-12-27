@@ -200,3 +200,65 @@ def test_new_method_checks(emulator, options, message):
     obs = observed(n=200)
     with pytest.raises(ValueError, match=message):
         CMDLikelihood(cells_for(obs), obs, emulator, population(), mags, n_stars=500, n_realisations=6, **options)
+
+
+def _two_populations(em, method, seeds=(11, 11), **kw):
+    from ale.cmd import MultiCMDLikelihood
+    liks = []
+    for k, alpha in enumerate((2.0, 2.6)):
+        obs = observed(alpha=alpha, n=400, seed=10 + k)
+        liks.append(CMDLikelihood(cells_for(obs), obs, em, population(), mags, emulator_error=method, path="fresh",
+                                  n_stars=1500, n_realisations=6, contamination=0.01, rng=k,
+                                  realisation_seed=seeds[k], **kw))
+    return liks, MultiCMDLikelihood
+
+
+def test_multi_population_marginalise_is_joint(dropout_emulator):
+    liks, Multi = _two_populations(dropout_emulator, "marginalise")
+    multi = Multi(liks)
+    phis = [{"alpha": 2.0, "mu_age": 0.5}, {"alpha": 2.6, "mu_age": 0.5}]
+    per = [lik.log_likelihood_realisations(phi) for lik, phi in zip(liks, phis)]
+    from scipy.special import logsumexp
+    joint = logsumexp(per[0] + per[1]) - np.log(len(per[0]))       # log mean exp, computed stably
+    assert multi.log_likelihood(phis) == pytest.approx(joint)
+    separate = sum(lik.log_likelihood(phi) for lik, phi in zip(liks, phis))     # independent errors: different
+    assert multi.log_likelihood(phis) != pytest.approx(separate)
+
+
+def test_multi_population_single_value_methods_add(dropout_emulator):
+    liks, Multi = _two_populations(dropout_emulator, "realisation", realisation=2)
+    phis = [{"alpha": 2.0, "mu_age": 0.5}, {"alpha": 2.6, "mu_age": 0.5}]
+    assert Multi(liks).log_likelihood(phis) == pytest.approx(sum(l.log_likelihood(p) for l, p in zip(liks, phis)))
+    single = Multi(liks[:1])
+    assert single.log_likelihood(phis[:1]) == pytest.approx(liks[0].log_likelihood(phis[0]))
+
+
+def test_multi_population_shared_entries_and_checks(dropout_emulator):
+    liks, Multi = _two_populations(dropout_emulator, "none")
+    phis = [{"alpha": 2.0}, {"alpha": 2.6}]
+    out = Multi(liks).log_likelihood(phis, shared={"mu_age": 0.5})
+    assert out == pytest.approx(sum(l.log_likelihood(dict(p, mu_age=0.5)) for l, p in zip(liks, phis)))
+    with pytest.raises(ValueError, match="one phi per population"):
+        Multi(liks).log_likelihood(phis[:1])
+    other, _ = _two_populations(dropout_emulator, "none", seeds=(11, 12))
+    with pytest.raises(ValueError, match="realisation_seed"):
+        Multi(other)
+
+
+def test_one_unusable_realisation_does_not_cancel_the_average(dropout_emulator):
+    # a realisation whose synthetic stars all miss the window has L = 0, not log L = -inf for the average
+    obs = observed(n=400)
+    lik = CMDLikelihood(cells_for(obs), obs, dropout_emulator, population(), mags, emulator_error="marginalise",
+                        path="fresh", n_stars=1500, n_realisations=6, contamination=0.01, rng=3)
+    phi = {"alpha": 2.35, "mu_age": 0.5}
+    good = lik.log_likelihood_realisations(phi)
+    real = lik.cell_probabilities
+    def one_bad(p):
+        P = real(p).copy()
+        P[0] = np.nan
+        return P
+    lik.cell_probabilities = one_bad
+    per = lik.log_likelihood_realisations(phi)
+    assert per[0] == -np.inf and np.allclose(per[1:], good[1:])
+    from scipy.special import logsumexp
+    assert lik.log_likelihood(phi) == pytest.approx(logsumexp(good[1:]) - np.log(6))

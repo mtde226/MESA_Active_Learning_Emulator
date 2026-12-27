@@ -4,7 +4,7 @@ Companion to the ALE code (`ale/`) and the design doc (`docs/active_learning_des
 
 Updated 15 Dec 2026: fixes to random seeds and realisations (NR-10, NR-14, NR-23, NR-38), pathwise Gaussian-process realisations (NR-43), and Part 2 items 12–14.
 
-Updated 27 Dec 2026: shared parameters across objects (NR-46), running samplers to convergence (NR-47), the post-inference emulator-error check (NR-48), the CMD realisation and latent methods (NR-49), and Part 2 items 19–26. Earlier (26 Dec): Hamiltonian Monte Carlo sampler (NR-44), differentiable neural-network predictions (NR-45), Part 2 items 15–18.
+Updated 27 Dec 2026: shared parameters across objects (NR-46), running samplers to convergence (NR-47), the post-inference emulator-error check (NR-48), the CMD realisation and latent methods (NR-49), several CMD populations (NR-50), and Part 2 items 19–28. Earlier (26 Dec): Hamiltonian Monte Carlo sampler (NR-44), differentiable neural-network predictions (NR-45), Part 2 items 15–18.
 
 Every place in the code where we discussed methodology carries a comment of the form
 
@@ -489,6 +489,15 @@ Part 1 lists each key: where it is in the code, what was discussed or decided, a
   - Before the move, toy 3 computed these with its own likelihood and its own realisations; it now uses CMDLikelihood, whose realisations come from its own seed. Results agree in distribution, not run for run.
 - **References:** as NR-38 and NR-46.
 
+### NR-50 Several CMD populations sharing parameters and the emulator's error
+- **Code:** `ale/cmd.py` (`MultiCMDLikelihood`, `CMDLikelihood(realisation_seed=...)`, `log_likelihood_realisations`).
+- **Discussed:**
+  - Several observed CMDs (clusters), each with its own CMDLikelihood (cells, stars, population, photometric errors), share parameters (e.g. the coefficients of a physics rule) and one emulator. The emulator's error is then shared too: realisation s must be the same function in every cluster (one realisation_seed for all, checked).
+  - Joint treatment: none, realisation and latent add the clusters' log L (same realisation or same latent coefficients in each); marginalise averages the product of the clusters' likelihoods over realisations, log mean_s prod_k L_k(s), not the product of each cluster's average (which would treat the error as independent between clusters and understate it); plugin adds each cluster's over-dispersed model, which ignores the correlation between clusters (an approximation).
+  - Each cluster's own measured quantities (e.g. its [Fe/H]) enter as priors on that cluster's parameters, once per cluster (NR-46). The cluster parameters are sampled with the shared ones (not integrated out).
+  - Toy 6 tests it: K = 3 and 5 clusters of toy 3's population, sharing the shared function's coefficients, each with a measured prior on its mean x2.
+- **References:** as NR-38, NR-46 and NR-49.
+
 ---
 
 ## Part 2 — Deviations and assumptions in the code to review
@@ -520,6 +529,8 @@ Part 1 lists each key: where it is in the code, what was discussed or decided, a
 24. **Prior gradients and HMC reproducibility (NR-46, NR-47).** The parameters' own priors enter the HMC gradient by finite differences (item 20), so a model whose priors were differentiated exactly before (the toy pair problem's power law) gives HMC chains that agree statistically but not to the last digit with the earlier code: HMC trajectories amplify differences of about 1e-6.
 25. **Post-inference threshold (NR-48).** scatter / width <= 0.1 per shared parameter, after removing the Monte Carlo noise of each posterior mean; a choice to review, like f = 0.1.
 26. **CMD realisations (NR-49).** CMDLikelihood draws its realisations through ensemble_view with its own seed (hard routing); hierarchy uses class_predictions with the class mixture. For an emulator without a classifier both give the same kind of realisation; with a classifier, the CMD path routes each synthetic star to its most probable class.
+27. **Plugin across populations (NR-50).** MultiCMDLikelihood's plugin method sums each cluster's over-dispersed model and so ignores the emulator error's correlation between clusters; marginalise, realisation and latent keep it. Use plugin across clusters only as a cheap approximation.
+28. **Realisations that produce no population (NR-38, NR-50).** A realisation whose synthetic stars all fall outside the CMD window has undefined cell probabilities. It now counts as L = 0 in marginalise (the other realisations keep their values) and is left out of plugin's moments; before 27 Dec 2026 one such realisation made log L = -inf at every phi. none, realisation and latent still give -inf for it.
 
 ---
 

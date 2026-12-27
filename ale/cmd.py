@@ -314,6 +314,10 @@ class CMDLikelihood:
     latent_weights : (n_realisations, R) array, optional
         The latent method's basis weights (hierarchy.latent_basis, e.g. from
         latent_basis_from); phi then needs "latent_0" .. "latent_{R-1}".
+    realisation_seed : int, optional
+        Seed of the emulator realisations (default drawn from rng). Give the same seed to the
+        likelihoods of several populations so that realisation s is the same function in each
+        (MultiCMDLikelihood).
     kind : {"multinomial", "poisson"}, optional
         Default "multinomial".
     path : {"reweight", "fresh"}, optional
@@ -351,7 +355,8 @@ class CMDLikelihood:
                  proposal=None, proposal_phi: Optional[dict] = None, photometric_error: Optional[Callable] = None,
                  completeness: Optional[Callable] = None, n_error_draws: int = 20, contamination="fit",
                  control=None, total="fit", n_realisations: int = 30, classes: str = "hard",
-                 min_n_eff: float = 1000.0, rng=0, realisation: Optional[int] = None, latent_weights=None):
+                 min_n_eff: float = 1000.0, rng=0, realisation: Optional[int] = None, latent_weights=None,
+                 realisation_seed: Optional[int] = None):
         if emulator_error not in EMULATOR_ERROR:
             raise ValueError(f"emulator_error must be one of {EMULATOR_ERROR} (a required choice).")
         if kind not in KINDS:
@@ -393,6 +398,8 @@ class CMDLikelihood:
         # one seed for every emulator evaluation, so realisation r is the same function of theta at every phi
         # (common random numbers); a new seed per call would make "marginalise" and "plugin" noisy in phi
         self._view_seed = int(self.rng.integers(2 ** 31))
+        if realisation_seed is not None:
+            self._view_seed = int(realisation_seed)
         self.proposal, self.proposal_phi = proposal, proposal_phi or {}
         self.last_n_eff = None
         if path == "reweight":
@@ -542,18 +549,33 @@ class CMDLikelihood:
                 out = np.sum(np.where(n > 0, n * np.log(lam), 0.0) - lam - gammaln(n + 1), axis=-1)
         return np.where(np.isfinite(out), out, -np.inf)
 
+    def log_likelihood_realisations(self, phi) -> np.ndarray:
+        """
+        (R,) log L(phi) under each emulator realisation (one value for none, realisation and latent).
+        A realisation whose synthetic population puts no star in the window (undefined cell
+        probabilities) cannot produce the observed CMD: its log L is -inf (L = 0), and the other
+        realisations keep their values.
+        """
+        P = self._contaminated(self.cell_probabilities(phi), phi)
+        out = np.full(P.shape[0], -np.inf)
+        ok = np.all(np.isfinite(P), axis=1)
+        if ok.any():
+            out[ok] = np.atleast_1d(self._single(P[ok], phi))
+        return out
+
     def log_likelihood(self, phi) -> float:
         """log L(phi) (constants dropped for the multinomial), with the chosen emulator-error treatment."""
-        P = self._contaminated(self.cell_probabilities(phi), phi)
-        if not np.all(np.isfinite(P)):
-            return -np.inf
-        if self.emulator_error in ("none", "realisation", "latent") or P.shape[0] == 1:
-            return float(self._single(P[0], phi))
-        if self.emulator_error == "marginalise":
-            ll = self._single(P, phi)
-            m = np.max(ll)
-            return float(m + math.log(np.mean(np.exp(ll - m)))) if np.isfinite(m) else -np.inf
-        return float(self._plugin(P, phi))
+        if self.emulator_error == "plugin":
+            P = self._contaminated(self.cell_probabilities(phi), phi)
+            P = P[np.all(np.isfinite(P), axis=1)]           # the realisations that produce a population
+            if P.shape[0] == 0:
+                return -np.inf
+            return float(self._plugin(P, phi)) if P.shape[0] > 1 else float(self._single(P[0], phi))
+        ll = self.log_likelihood_realisations(phi)
+        if ll.shape[0] == 1:
+            return float(ll[0])
+        m = np.max(ll)                                         # marginalise: the mean likelihood over realisations
+        return float(m + math.log(np.mean(np.exp(ll - m)))) if np.isfinite(m) else -np.inf
 
     def _plugin(self, P, phi):
         """Mean probabilities with an over-dispersed count model fitted to the realisations' spread."""
@@ -599,3 +621,50 @@ class CMDLikelihood:
         with np.errstate(divide="ignore", invalid="ignore"):
             term = np.where(n > 0, n * np.log(n / lam), 0.0)
         return float(2 * np.sum(lam - n + term))
+
+
+# Methodology [NR-50] (discussed): several populations sharing parameters and the emulator's realisations.
+#   See docs/necessary_reading.md.
+class MultiCMDLikelihood:
+    """
+    The likelihood of several observed CMDs (e.g. clusters) with one emulator: the product of the
+    populations' likelihoods, with the emulator error treated jointly. Each population has its own
+    CMDLikelihood (cells, observed stars, population, photometric errors); all must use the same
+    emulator-error method, number of realisations and realisation seed, so that realisation s is
+    the same function in every population.
+
+    * none, realisation, latent: the sum of the populations' log L (the same realisation, or the
+      same latent coefficients, in each; pass shared coefficients in `shared`).
+    * marginalise: log mean over realisations of the product of the populations' likelihoods
+      (not the product of each population's average, which would treat the emulator's error as
+      independent between populations).
+    * plugin: the sum of each population's plugin log L; this ignores the correlation of the
+      emulator error between populations (an approximation).
+    """
+
+    def __init__(self, likelihoods):
+        self.likelihoods = list(likelihoods)
+        if not self.likelihoods:
+            raise ValueError("Give at least one CMDLikelihood.")
+        first = self.likelihoods[0]
+        for lik in self.likelihoods[1:]:
+            if (lik.emulator_error, lik.n_realisations, lik._view_seed) != \
+                    (first.emulator_error, first.n_realisations, first._view_seed):
+                raise ValueError("Every population needs the same emulator_error, n_realisations and "
+                                 "realisation_seed (so that the realisations are shared).")
+            if lik.emulator is not first.emulator:
+                raise ValueError("Every population must use the same emulator.")
+        self.emulator_error = first.emulator_error
+
+    def log_likelihood(self, phis, shared: Optional[dict] = None) -> float:
+        """log L of the populations' parameters phis (one dict each), plus `shared` entries given to every one."""
+        if len(phis) != len(self.likelihoods):
+            raise ValueError(f"Give one phi per population ({len(self.likelihoods)}).")
+        phis = [dict(phi, **(shared or {})) for phi in phis]
+        if self.emulator_error == "plugin":
+            return float(sum(lik.log_likelihood(phi) for lik, phi in zip(self.likelihoods, phis)))
+        ll = sum(lik.log_likelihood_realisations(phi) for lik, phi in zip(self.likelihoods, phis))
+        if ll.shape[0] == 1:
+            return float(ll[0])
+        m = np.max(ll)
+        return float(m + math.log(np.mean(np.exp(ll - m)))) if np.isfinite(m) else -np.inf
