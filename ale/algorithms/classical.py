@@ -175,7 +175,7 @@ def _gp_kernel(n_inputs, nu, length_scale, noise):
 
 
 @register_algorithm("regressor", "gaussian_process")
-class GaussianProcessRegressor(_PerOutputMixin, Regressor):
+class GaussianProcessRegressor(pathwise.PathwiseSamples, _PerOutputMixin, Regressor):
     """
     Exact Gaussian process per output (scikit-learn), with a Matern kernel
     and one length scale per input. Its uncertainty is the GP posterior
@@ -296,22 +296,6 @@ class GaussianProcessRegressor(_PerOutputMixin, Regressor):
                 "coef": lower(y[:, None] - g - eps), "mean_coef": lower(y), "feature_solve": lower(F_train),
             }
         return self._paths[key]
-
-    def predict_samples(self, X, n_samples: int = 100, rng=None):
-        """
-        n_samples pathwise posterior realisations, shape (n_samples, n,
-        n_outputs): each one fixed function of the inputs (the same seed gives
-        the same functions in every call, whatever the batch), with marginal
-        variances equal to the GP's predictive variances (see pathwise).
-        """
-        X = self._check_predict_input(X)
-        seed = int(np.random.default_rng(rng).integers(2 ** 62))
-        mean, var = self.predict_moments(X)
-        out = np.empty((int(n_samples), X.shape[0], len(self.models)))
-        for k in range(len(self.models)):
-            out[:, :, k] = pathwise.evaluate(X, self._path_parts(k, seed, int(n_samples)), mean[:, k],
-                                             np.sqrt(var[:, k]))
-        return out
 
 
 @register_algorithm("classifier", "gaussian_process")

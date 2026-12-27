@@ -52,7 +52,7 @@ def _build_model(gpytorch, inducing_points, nu):
 
 
 @register_algorithm("regressor", "sparse_gp")
-class SparseGPRegressor(Regressor):
+class SparseGPRegressor(pathwise.PathwiseSamples, Regressor):
     """
     Sparse variational GP per output (GPyTorch), Matern kernel with one length
     scale per input. Predictions report the latent function's variance (no
@@ -213,22 +213,6 @@ class SparseGPRegressor(Regressor):
                 "inducing_matrix": H,
             }
         return self._paths[key]
-
-    def predict_samples(self, X, n_samples: int = 100, rng=None):
-        """
-        n_samples pathwise realisations of the variational posterior, shape
-        (n_samples, n, n_outputs): each one fixed function of the inputs (the
-        same seed gives the same functions in every call, whatever the batch),
-        with marginal variances equal to the predictive variances (see pathwise).
-        """
-        X = self._check_predict_input(X)
-        seed = int(np.random.default_rng(rng).integers(2 ** 62))
-        mean, var = self.predict_moments(X)
-        out = np.empty((int(n_samples), X.shape[0], len(self.models)))
-        for k in range(len(self.models)):
-            out[:, :, k] = pathwise.evaluate(X, self._path_parts(k, seed, int(n_samples)), mean[:, k],
-                                             np.sqrt(var[:, k]))
-        return out
 
     def _state_info(self):
         return {**Regressor._state_info(self), "inducing_counts": self.inducing_counts}

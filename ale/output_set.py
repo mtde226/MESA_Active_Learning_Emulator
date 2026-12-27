@@ -10,13 +10,12 @@ list of OutputScaling (one per regression output) in the same order.
 
 from __future__ import annotations
 
-import json
-import os
 from typing import Iterable, Optional
 
 import numpy as np
 
 from .output import Output
+from ._json_files import read_json, write_json
 
 FORMAT_VERSION = 1
 
@@ -216,21 +215,9 @@ class OutputSet:
         file is named ``<name>.output_set``; default "output_set" in the
         current directory). Returns the path written.
         """
-        filename = f"{name or 'output_set'}.output_set"
-        target = filename if path is None else os.fspath(path)
-        if os.path.isdir(target):
-            target = os.path.join(target, filename)
-        with open(target, "w", encoding="utf-8") as f:
-            json.dump(self._to_dict(), f, indent=2)
-        return target
+        return write_json(self._to_dict(), path, f"{name or 'output_set'}.output_set")
 
     @classmethod
     def read_output_set(cls, path) -> "OutputSet":
         """Load a set saved by save_output_set."""
-        path = os.fspath(path)
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise ValueError(f"'{path}' is not a JSON output-set file.") from error
-        return cls._from_dict(data)
+        return cls._from_dict(read_json(path, "output-set"))

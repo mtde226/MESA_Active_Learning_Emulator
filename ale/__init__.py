@@ -6,7 +6,8 @@ The main classes can be imported straight from the package:
     from ale import Parameter, ParameterSet, Emulator
 
 Emulator, EmulatorComponent, ModelSpec and the active-learning classes
-(ActiveLearning, Observations, Thresholds) are loaded only when first used,
+(ActiveLearning, Observations, Thresholds) and HierarchicalModel (shared parameters
+across objects) are loaded only when first used,
 because they bring in PyTorch and scikit-learn; the parameter and output classes stay
 quick to import on their own.
 """
@@ -18,10 +19,12 @@ from .parameter_map import ParameterMap
 from .parameter_set import ParameterSet
 
 __all__ = ["Parameter", "ParameterSet", "ParameterMap", "Output", "OutputSet", "Emulator", "EmulatorComponent",
-           "ModelSpec", "ActiveLearning", "Observations", "Thresholds"]
+           "ModelSpec", "ActiveLearning", "Observations", "Thresholds", "HierarchicalModel",
+           "run_until_converged"]
 
 _LAZY = {"Emulator": ".emulator", "EmulatorComponent": ".component", "ModelSpec": ".component",
-         "ActiveLearning": ".active", "Observations": ".active", "Thresholds": ".active"}
+         "ActiveLearning": ".active", "Observations": ".active", "Thresholds": ".active",
+         "HierarchicalModel": ".hierarchy", "run_until_converged": ".inference"}
 
 
 def __getattr__(name):

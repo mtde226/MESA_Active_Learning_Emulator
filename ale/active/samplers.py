@@ -21,7 +21,8 @@ walkers at once (one batched emulator call per step).
 * SobolStream: scrambled Sobol points continuing across rounds (state saved).
 * maximin_lhs, random_points, gap_filling: space-filling designs.
 * Diagnostics: integrated autocorrelation time, effective sample size,
-  split-R-hat, acceptance fraction and walker spread.
+  split-R-hat, acceptance fraction and walker spread; convergence() gives the
+  pass/fail test (used by ale.inference.run_until_converged).
 
 Methodology (discussed): stretch move as default, custom PT, SMC, Sobol
 continuing across rounds, maximin Latin hypercube seed, convergence needed
@@ -52,6 +53,17 @@ def _evaluate(fn, x) -> np.ndarray:
         values = np.asarray(fn(x[ok]), dtype=float)
         out[ok] = np.where(np.isnan(values), -np.inf, values)
     return out
+
+
+def _evaluate_parts(fn, x):
+    """Evaluate fn -> (log prior, log likelihood) on the points inside the unit box; -inf outside or for NaN."""
+    lpr, ll = np.full(x.shape[0], -np.inf), np.full(x.shape[0], -np.inf)
+    ok = _inside(x)
+    if ok.any():
+        a, b = fn(x[ok])
+        lpr[ok] = np.where(np.isnan(a), -np.inf, a)
+        ll[ok] = np.where(np.isnan(b), -np.inf, b)
+    return lpr, ll
 
 
 # ======================================================================
@@ -181,13 +193,7 @@ class ParallelTempering:
         self.swap_acceptance = np.zeros(max(n_temps - 1, 0))
 
     def _parts(self, x):
-        lpr, ll = np.full(x.shape[0], -np.inf), np.full(x.shape[0], -np.inf)
-        ok = _inside(x)
-        if ok.any():
-            a, b = self.log_parts(x[ok])
-            lpr[ok] = np.where(np.isnan(a), -np.inf, a)
-            ll[ok] = np.where(np.isnan(b), -np.inf, b)
-        return lpr, ll
+        return _evaluate_parts(self.log_parts, x)
 
     def run(self, x0, n_steps: int, thin: int = 1) -> dict:
         """
@@ -626,12 +632,7 @@ class SMC:
         x = np.asarray(self.prior_draw(n), dtype=float)
 
         def parts(u):
-            lpr, ll = np.full(u.shape[0], -np.inf), np.full(u.shape[0], -np.inf)
-            ok = _inside(u)
-            if ok.any():
-                a, b = self.log_parts(u[ok])
-                lpr[ok], ll[ok] = a, b
-            return np.where(np.isnan(lpr), -np.inf, lpr), np.where(np.isnan(ll), -np.inf, ll)
+            return _evaluate_parts(self.log_parts, u)
 
         lpr, ll = parts(x)
         beta, betas, log_z = 0.0, [0.0], 0.0
@@ -840,6 +841,23 @@ def split_rhat(chain) -> np.ndarray:
 def walker_spread(x) -> np.ndarray:
     """Std of the walkers per unit-box coordinate (a uniform spread over [0, 1] is about 0.29)."""
     return np.asarray(x, float).std(axis=0)
+
+
+def convergence(chain, tau_multiple: float = MIN_TAU_MULTIPLE, min_ess: float = 1000, max_rhat: float = 1.01) -> dict:
+    """
+    The convergence test of a chain (n_steps, n_walkers, d): it converged if it is at least
+    tau_multiple autocorrelation times long (the largest over parameters), its effective sample
+    size is at least min_ess and its largest split-R-hat is below max_rhat. Returns tau_max, ess,
+    rhat_max, steps, long_enough and converged.
+    """
+    chain = np.asarray(chain)
+    tau = autocorrelation_time(chain)
+    ess = effective_sample_size(chain, tau)
+    rhat = split_rhat(chain)
+    long_enough = bool(chain.shape[0] >= tau_multiple * np.max(tau))
+    rhat_max = float(np.nanmax(rhat))
+    return {"tau_max": float(np.max(tau)), "ess": float(ess), "rhat_max": rhat_max, "steps": int(chain.shape[0]),
+            "long_enough": long_enough, "converged": bool(long_enough and ess >= min_ess and rhat_max < max_rhat)}
 
 
 def chain_report(result: dict, full: bool = False) -> dict:

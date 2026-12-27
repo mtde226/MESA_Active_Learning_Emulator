@@ -161,6 +161,13 @@ class _Algorithm(abc.ABC):
         if not self.fitted:
             raise RuntimeError(f"{type(self).__name__} has not been fitted yet.")
 
+    def _check_predict_input(self, X) -> np.ndarray:
+        self._require_fitted()
+        X = _as_2d(X, "X")
+        if X.shape[1] != self.n_inputs:
+            raise ValueError(f"X has {X.shape[1]} columns; the model was fitted on {self.n_inputs}.")
+        return X
+
     # --- saving -----------------------------------------------------------
 
     def save(self, directory) -> str:
@@ -252,13 +259,6 @@ class Regressor(_Algorithm):
     def _fit(self, X, Y, X_val, Y_val, groups):
         ...
 
-    def _check_predict_input(self, X) -> np.ndarray:
-        self._require_fitted()
-        X = _as_2d(X, "X")
-        if X.shape[1] != self.n_inputs:
-            raise ValueError(f"X has {X.shape[1]} columns; the model was fitted on {self.n_inputs}.")
-        return X
-
     @abc.abstractmethod
     def predict_moments(self, X):
         """Mean and epistemic variance, each of shape (n, n_outputs), in normalised units."""
@@ -340,13 +340,6 @@ class Classifier(_Algorithm):
     def _fit(self, X, labels, X_val, labels_val, groups):
         ...
 
-    def _check_predict_input(self, X) -> np.ndarray:
-        self._require_fitted()
-        X = _as_2d(X, "X")
-        if X.shape[1] != self.n_inputs:
-            raise ValueError(f"X has {X.shape[1]} columns; the model was fitted on {self.n_inputs}.")
-        return X
-
     def predict_proba(self, X) -> np.ndarray:
         """Class probabilities, shape (n, n_classes)."""
         X = self._check_predict_input(X)
@@ -427,7 +420,51 @@ def _bootstrap_rows(n_rows, groups, rng):
     return np.concatenate([rows_of[g] for g in chosen])
 
 
-class Ensemble(Regressor):
+class _EnsembleMembers:
+    """What the regressor and classifier ensembles share: members, fitting them and saving them."""
+
+    def _setup_members(self, make_member, n_members, bootstrap, consequence: str):
+        if int(n_members) < 2:
+            raise ValueError("An ensemble needs at least 2 members.")
+        self.n_members, self.bootstrap, self.make_member = int(n_members), bool(bootstrap), make_member
+        probe = make_member(0)
+        if probe.deterministic and not self.bootstrap:
+            raise ValueError(
+                f"{type(probe).__name__} is deterministic, so ensemble members fitted on the same data would be "
+                f"{consequence}; use bootstrap=True."
+            )
+        self.members = []
+
+    def _fit_members(self, n_rows, groups, fit_one):
+        """fit_one(member, rows) for each new member; rows is a bootstrap resample, or None for all rows."""
+        seeds = np.random.SeedSequence(self.random_state).generate_state(self.n_members)
+        rng = self._rng()
+        self.members = []
+        for seed in seeds:
+            member = self.make_member(int(seed))
+            fit_one(member, _bootstrap_rows(n_rows, groups, rng) if self.bootstrap else None)
+            self.members.append(member)
+
+    def _save_members(self, directory, kind: str, state: dict) -> str:
+        self._require_fitted()
+        directory = os.fspath(directory)
+        os.makedirs(directory, exist_ok=True)
+        for i, member in enumerate(self.members):
+            member.save(os.path.join(directory, f"member_{i}"))
+        info = {"kind": kind, "n_members": self.n_members, "bootstrap": self.bootstrap,
+                "random_state": self.random_state, "state": state}
+        with open(os.path.join(directory, "ensemble.json"), "w", encoding="utf-8") as f:
+            json.dump(info, f, indent=2)
+        return directory
+
+    def _save_state(self, directory):  # handled by save()
+        pass
+
+    def _load_state(self, directory, info):  # handled by load_model()
+        pass
+
+
+class Ensemble(_EnsembleMembers, Regressor):
     """
     An ensemble of independently fitted members of one regression algorithm.
     Its mean and variance are those of the equal mixture of the members
@@ -451,30 +488,16 @@ class Ensemble(Regressor):
     def __init__(self, make_member: Callable[[int], Regressor], n_members: int = 5, bootstrap: bool = False,
                  random_state: Optional[int] = None):
         super().__init__(random_state)
-        if int(n_members) < 2:
-            raise ValueError("An ensemble needs at least 2 members.")
-        self.n_members, self.bootstrap, self.make_member = int(n_members), bool(bootstrap), make_member
-        probe = make_member(0)
-        if probe.deterministic and not self.bootstrap:
-            raise ValueError(
-                f"{type(probe).__name__} is deterministic, so ensemble members fitted on the same data would be "
-                "identical and give no uncertainty; use bootstrap=True."
-            )
+        self._setup_members(make_member, n_members, bootstrap, "identical and give no uncertainty")
         self.has_uncertainty = True
-        self.members = []
 
     def _fit(self, X, Y, X_val, Y_val, groups):
-        seeds = np.random.SeedSequence(self.random_state).generate_state(self.n_members)
-        rng = self._rng()
-        self.members = []
-        for seed in seeds:
-            member = self.make_member(int(seed))
-            if self.bootstrap:
-                rows = _bootstrap_rows(X.shape[0], groups, rng)
-                member.fit(X[rows], Y[rows], X_val, Y_val, None if groups is None else groups[rows])
-            else:
+        def fit_one(member, rows):
+            if rows is None:
                 member.fit(X, Y, X_val, Y_val, groups)
-            self.members.append(member)
+            else:
+                member.fit(X[rows], Y[rows], X_val, Y_val, None if groups is None else groups[rows])
+        self._fit_members(X.shape[0], groups, fit_one)
 
     def predict_moments(self, X):
         X = self._check_predict_input(X)
@@ -489,25 +512,11 @@ class Ensemble(Regressor):
         return pooled[:n_samples] if pooled.shape[0] >= n_samples else pooled
 
     def save(self, directory) -> str:
-        self._require_fitted()
-        directory = os.fspath(directory)
-        os.makedirs(directory, exist_ok=True)
-        for i, member in enumerate(self.members):
-            member.save(os.path.join(directory, f"member_{i}"))
-        info = {"kind": "regressor_ensemble", "n_members": self.n_members, "bootstrap": self.bootstrap,
-                "random_state": self.random_state, "state": Regressor._state_info(self)}
-        with open(os.path.join(directory, "ensemble.json"), "w", encoding="utf-8") as f:
-            json.dump(info, f, indent=2)
-        return directory
-
-    def _save_state(self, directory):  # handled by save()
-        pass
-
-    def _load_state(self, directory, info):  # handled by load_ensemble()
-        pass
+        return self._save_members(directory, "regressor_ensemble", Regressor._state_info(self))
 
 
-class EnsembleClassifier(Classifier):
+
+class EnsembleClassifier(_EnsembleMembers, Classifier):
     """An ensemble of classifiers; probabilities are averaged and the members' probabilities are its samples."""
 
     algorithm_name = "ensemble"
@@ -515,32 +524,18 @@ class EnsembleClassifier(Classifier):
     def __init__(self, make_member: Callable[[int], Classifier], n_members: int = 5, bootstrap: bool = False,
                  random_state: Optional[int] = None):
         super().__init__(random_state)
-        if int(n_members) < 2:
-            raise ValueError("An ensemble needs at least 2 members.")
-        self.n_members, self.bootstrap, self.make_member = int(n_members), bool(bootstrap), make_member
-        probe = make_member(0)
-        if probe.deterministic and not self.bootstrap:
-            raise ValueError(
-                f"{type(probe).__name__} is deterministic, so ensemble members fitted on the same data would be "
-                "identical; use bootstrap=True."
-            )
-        self.members = []
+        self._setup_members(make_member, n_members, bootstrap, "identical")
 
     def _fit(self, X, labels, X_val, labels_val, groups):
-        seeds = np.random.SeedSequence(self.random_state).generate_state(self.n_members)
-        rng = self._rng()
-        self.members = []
-        for seed in seeds:
-            member = self.make_member(int(seed))
-            if self.bootstrap:
-                rows = _bootstrap_rows(X.shape[0], groups, rng)
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", EmulatorWarning)  # a resample may miss a class
-                    member.fit(X[rows], labels[rows], self.n_classes, X_val, labels_val,
-                               None if groups is None else groups[rows])
-            else:
+        def fit_one(member, rows):
+            if rows is None:
                 member.fit(X, labels, self.n_classes, X_val, labels_val, groups)
-            self.members.append(member)
+                return
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", EmulatorWarning)  # a resample may miss a class
+                member.fit(X[rows], labels[rows], self.n_classes, X_val, labels_val,
+                           None if groups is None else groups[rows])
+        self._fit_members(X.shape[0], groups, fit_one)
 
     def _predict_proba(self, X):
         return np.mean([m.predict_proba(X) for m in self.members], axis=0)
@@ -549,22 +544,8 @@ class EnsembleClassifier(Classifier):
         return np.stack([m.predict_proba(X) for m in self.members])
 
     def save(self, directory) -> str:
-        self._require_fitted()
-        directory = os.fspath(directory)
-        os.makedirs(directory, exist_ok=True)
-        for i, member in enumerate(self.members):
-            member.save(os.path.join(directory, f"member_{i}"))
-        info = {"kind": "classifier_ensemble", "n_members": self.n_members, "bootstrap": self.bootstrap,
-                "random_state": self.random_state, "state": Classifier._state_info(self)}
-        with open(os.path.join(directory, "ensemble.json"), "w", encoding="utf-8") as f:
-            json.dump(info, f, indent=2)
-        return directory
+        return self._save_members(directory, "classifier_ensemble", Classifier._state_info(self))
 
-    def _save_state(self, directory):
-        pass
-
-    def _load_state(self, directory, info):
-        pass
 
 
 def load_model(directory):

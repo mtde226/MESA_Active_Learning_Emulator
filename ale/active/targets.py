@@ -41,6 +41,8 @@ from typing import Callable, Optional, Sequence, Union
 
 import numpy as np
 
+from ..gaussian import logpdf_diag, logpdf_full
+
 #: Default allowed ratio of emulator error to observational error.
 DEFAULT_F = 0.1
 #: Default quantile over the posterior / reference samples.
@@ -123,21 +125,17 @@ class Observations:
         mean (n, K) and covariance (n, K, K) (transformed space, hard routing).
         Points without a prediction get -inf.
         """
-        objects = range(self.n_objects) if objects is None else objects
+        objects = list(range(self.n_objects) if objects is None else objects)
         mean = np.asarray(mean, float)
         cov = np.asarray(covariance, float)
         n, K = mean.shape
-        out = np.full((n, len(list(objects))), -np.inf)
+        out = np.full((n, len(objects)), -np.inf)
         ok = np.all(np.isfinite(mean), axis=1) & np.all(np.isfinite(cov.reshape(n, -1)), axis=1)
         if not ok.any():
             return out
-        for col, j in enumerate(objects):
-            total = cov[ok] + np.diag(self.sigma[j] ** 2)[None]
-            r = self.values[j][None] - mean[ok]
-            chol = np.linalg.cholesky(total)
-            z = np.linalg.solve(chol, r[..., None])[..., 0]
-            logdet = 2.0 * np.log(np.diagonal(chol, axis1=1, axis2=2)).sum(axis=1)
-            out[ok, col] = -0.5 * (z ** 2).sum(axis=1) - 0.5 * (logdet + K * math.log(2 * math.pi))
+        total = cov[ok][:, None] + np.eye(K)[None, None] * (self.sigma[objects] ** 2)[None, :, None, :]   # (m, J, K, K)
+        r = self.values[objects][None] - mean[ok][:, None, :]
+        out[ok] = logpdf_full(r, total)
         return out
 
     def log_likelihood_samples(self, samples) -> np.ndarray:
@@ -148,8 +146,8 @@ class Observations:
         """
         x = np.asarray(samples, float)                                   # (S, n, K)
         r = self.values[None, None] - x[:, :, None, :]                   # (S, n, J, K)
-        s2 = self.sigma ** 2                                             # (J, K)
-        out = -0.5 * ((r ** 2) / s2 + np.log(2 * math.pi * s2)).sum(axis=-1)
+        s2 = (self.sigma ** 2)[None, None]                               # (J, K)
+        out = logpdf_diag(r, s2)
         return np.where(np.isfinite(out), out, -np.inf)
 
     def best_log_likelihood(self, truth) -> np.ndarray:

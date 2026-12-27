@@ -153,3 +153,50 @@ def test_fresh_path_realisations_fixed_across_calls(dropout_emulator, treatment)
     first = lik.log_likelihood(phi)
     lik.log_likelihood({"alpha": 2.0, "mu_age": 0.4})
     assert lik.log_likelihood(phi) == first
+
+
+@pytest.mark.parametrize("path", ["reweight", "fresh"])
+def test_latent_at_zero_equals_none_and_moves_with_z(dropout_emulator, path):
+    obs = observed(n=500)
+    common = dict(path=path, n_stars=2000, n_realisations=6, contamination=0.01, rng=3)
+    base = CMDLikelihood(cells_for(obs), obs, dropout_emulator, population(), mags, emulator_error="none", **common)
+    probe = CMDLikelihood(cells_for(obs), obs, dropout_emulator, population(), mags, emulator_error="none", **common)
+    ref = population().sample({"alpha": 2.0, "mu_age": 0.5}, 500, rng=5)
+    lik0 = CMDLikelihood(cells_for(obs), obs, dropout_emulator, population(), mags, emulator_error="marginalise",
+                         **common)
+    w, captured = lik0.latent_basis_from(ref, R=2)
+    assert w.shape == (6, 2) and 0 < captured <= 1
+    lat = CMDLikelihood(cells_for(obs), obs, dropout_emulator, population(), mags, emulator_error="latent",
+                        latent_weights=w, **common)
+    phi = {"alpha": 2.35, "mu_age": 0.5}
+    assert lat.log_likelihood(dict(phi, latent_0=0.0, latent_1=0.0)) == pytest.approx(base.log_likelihood(phi))
+    assert lat.log_likelihood(dict(phi, latent_0=2.0, latent_1=-2.0)) != pytest.approx(base.log_likelihood(phi))
+    del probe
+
+
+def test_realisation_method(dropout_emulator):
+    obs = observed(n=500)
+    common = dict(path="fresh", n_stars=2000, n_realisations=6, contamination=0.01, rng=3)
+    phi = {"alpha": 2.35, "mu_age": 0.5}
+    values = []
+    for s in (0, 1):
+        lik = CMDLikelihood(cells_for(obs), obs, dropout_emulator, population(), mags, emulator_error="realisation",
+                            realisation=s, **common)
+        first = lik.log_likelihood(phi)
+        lik.log_likelihood({"alpha": 2.0, "mu_age": 0.4})
+        assert np.isfinite(first) and lik.log_likelihood(phi) == first     # a fixed function of theta
+        values.append(first)
+    assert values[0] != values[1]                                          # different realisations
+
+
+@pytest.mark.parametrize("options, message", [
+    ({"emulator_error": "realisation"}, "realisation in"),
+    ({"emulator_error": "realisation", "realisation": 9}, "realisation in"),
+    ({"emulator_error": "latent"}, "latent_weights"),
+    ({"emulator_error": "latent", "latent_weights": np.zeros((3, 2))}, "shape"),
+    ({"emulator_error": "realisation", "realisation": 0, "classes": "marginalised"}, "classes='hard'"),
+])
+def test_new_method_checks(emulator, options, message):
+    obs = observed(n=200)
+    with pytest.raises(ValueError, match=message):
+        CMDLikelihood(cells_for(obs), obs, emulator, population(), mags, n_stars=500, n_realisations=6, **options)

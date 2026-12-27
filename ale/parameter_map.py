@@ -40,14 +40,13 @@ from __future__ import annotations
 
 import importlib
 import inspect
-import json
-import os
 import warnings
 from typing import Callable, Dict, Optional, Union, Iterable
 
 import numpy as np
 
 from .parameter_set import ParameterSet
+from ._json_files import read_json, write_json
 
 FORMAT_VERSION = 1
 
@@ -388,13 +387,7 @@ class ParameterMap:
         str
             Path of the written file.
         """
-        filename = f"{name or 'parameter_map'}.param_map"
-        target = filename if path is None else os.fspath(path)
-        if os.path.isdir(target):
-            target = os.path.join(target, filename)
-        with open(target, "w", encoding="utf-8") as f:
-            json.dump(self._to_dict(), f, indent=2)
-        return target
+        return write_json(self._to_dict(), path, f"{name or 'parameter_map'}.param_map")
 
     @classmethod
     def read_parameter_map(cls, path, strict: bool = True) -> "ParameterMap":
@@ -414,10 +407,4 @@ class ParameterMap:
             If the file is not a JSON parameter-map file, or a function or
             prior cannot be restored.
         """
-        path = os.fspath(path)
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise ValueError(f"'{path}' is not a JSON parameter-map file.") from error
-        return cls._from_dict(data, strict=strict)
+        return cls._from_dict(read_json(path, "parameter-map"), strict=strict)

@@ -4,7 +4,7 @@ Companion to the ALE code (`ale/`) and the design doc (`docs/active_learning_des
 
 Updated 15 Dec 2026: fixes to random seeds and realisations (NR-10, NR-14, NR-23, NR-38), pathwise Gaussian-process realisations (NR-43), and Part 2 items 12–14.
 
-Updated 26 Dec 2026: Hamiltonian Monte Carlo sampler (NR-44), differentiable neural-network predictions (NR-45) and Part 2 items 15–18.
+Updated 27 Dec 2026: shared parameters across objects (NR-46), running samplers to convergence (NR-47), the post-inference emulator-error check (NR-48), the CMD realisation and latent methods (NR-49), and Part 2 items 19–26. Earlier (26 Dec): Hamiltonian Monte Carlo sampler (NR-44), differentiable neural-network predictions (NR-45), Part 2 items 15–18.
 
 Every place in the code where we discussed methodology carries a comment of the form
 
@@ -399,8 +399,8 @@ Part 1 lists each key: where it is in the code, what was discussed or decided, a
   - Miller, N., Joyce, M. & Mocz, P. (2026). Custom Colors: a module for computing synthetic photometry on-the-fly in stellar evolution calculations, integrated with MESA and usable with other stellar evolution codes. arXiv:2608.04211. https://arxiv.org/abs/2608.04211 [verified]
   - MESA documentation, custom_colors test suite. https://docs.mesastar.org/en/stable/test_suite/custom_colors.html [verified]
 
-### NR-40 Hierarchical inference with shared emulator error (deferred)
-- **Code:** none yet; noted in the design doc.
+### NR-40 Hierarchical inference with shared emulator error (now NR-46)
+- **Code:** `ale/hierarchy.py` (NR-46): objects sharing parameters, with the emulator's coherent realisations shared by every object; `ale/cmd.py` realisation and latent methods (NR-49).
 - **Discussed:** I had first presented the shared-error formula without a source, which was corrected. It will be designed with the inference stage. [summary]
 - **References:** Kennedy & O'Hagan (2001), NR-01; Higdon et al. (2004), NR-01.
 
@@ -450,6 +450,45 @@ Part 1 lists each key: where it is in the code, what was discussed or decided, a
 - **References:**
   - Paszke, A. et al. (2019). PyTorch: an imperative style, high-performance deep learning library. *NeurIPS* 32. https://arxiv.org/abs/1912.01703 [verified]
 
+### NR-46 Shared parameters across objects (hierarchical models)
+- **Code:** `ale/hierarchy.py` (`HierarchicalModel`, the multi-object likelihoods `ll_*`, `latent_basis`).
+- **Discussed:**
+  - Observed objects whose emulator inputs depend on parameters at three levels: population (shared by all), group (shared within a group: a cluster's or binary's age, [Fe/H], Y, distance, ...) and object. Each level is a ParameterSet, so any registered prior applies, with one set per group or object where the priors differ (e.g. each cluster's measured [Fe/H]).
+  - A measurement of a shared quantity is that parameter's prior, applied once per group. Applying it to each object's input instead counts it once per object: toy 2's double-count variant gave the shared input 0.30x the correct width and 11% coverage of its 68% interval (Dec 2026). Objects that need not share the value exactly take an offset parameter (input = shared value + offset), as in toys 2 and 4.
+  - Emulator inputs are passed through or derived by functions of parameters, per-object constants and other inputs (the ParameterMap convention, extended to several levels and chaining).
+  - Optional hierarchical priors (group_conditional, object_conditional): e.g. a cluster's age drawn from a population distribution. These must include their normalising terms whenever they depend on sampled parameters (e.g. -log sigma for a sampled width), or those parameters are biased.
+  - The emulator-error methods of the toy suite (independent, block, joint, average, realisation, latent), with coherent realisations shared by every object (NR-40). Checked against the toy code: equal log posteriors (to 1e-16, differences between points) for the true function and all six methods on toy 4's pair problem; HMC on the 1-pair problem reproduces the toy posterior.
+  - Gradients for HMCSampler (NR-44) by autograd through the inputs, conditionals, likelihood and differentiable predictions (NR-45); the parameters' own priors by central differences in unit-box coordinates (they are one-dimensional and any registered prior is allowed).
+- **References:**
+  - Gelman, A., Carlin, J. B., Stern, H. S., Dunson, D. B., Vehtari, A. & Rubin, D. B. (2013). *Bayesian Data Analysis*, 3rd ed., ch. 5 "Hierarchical models" (p. 101). CRC Press. http://www.stat.columbia.edu/~gelman/book/ [verified]
+
+### NR-47 Running a sampler to convergence, with a worst-case stop and saved progress
+- **Code:** `ale/inference.py` (`run_until_converged`, `Checkpoint`, `start_points`, `rescue_stragglers`), `ale/active/samplers.py` (`convergence`).
+- **Discussed:**
+  - Burn-in (stretch and tempering: burn_phases runs, stranded walkers moved between phases only, so the kept chain is a valid MCMC run; HMC: its warmup adaptation), then the chain is extended, doubling its length, until it passes the convergence test or reaches max_steps, the worst-case stop. Every result records which ("stopped": "converged" or "max_steps").
+  - The convergence test: the chain is at least 50 autocorrelation times long (the largest over parameters), the effective sample size is at least 1000 and the largest split-R-hat is below 1.01 (the toy suite's thresholds, all settable). Same autocorrelation time, ESS and split-R-hat functions as chain_report.
+  - Saved progress: every random step (starting points, blocks of sampler steps, straggler moves) is kept and saved with the random generator's state; a run restarted with the same file and key replays the saved steps and continues, giving exactly the chain an uninterrupted run gives (tested for all three samplers). The key guards against reusing progress made with other settings. Parallel tempering's runs are not split into blocks (its ladder adapts within a run).
+  - Moved from the toy suite's sample_everything / sample_hmc / resumable_steps, unchanged in behaviour: a toy trial run before and after the move gave identical rows (stretch sampler).
+- **References:**
+  - Foreman-Mackey, D. et al. (2013), NR-21 (autocorrelation time, the 50 tau guidance); Gelman et al. (2013) and Vehtari, A. et al. (2021), NR-22 (split-R-hat). [see those entries]
+
+### NR-48 Post-inference check of the emulator error
+- **Code:** `ale/inference.py` (`realisation_check`, `posterior_reference`).
+- **Discussed:**
+  - The active-learning loop stays per object (its job is the emulator, not one dataset's joint posterior; a sharp joint posterior from an early, inaccurate emulator could steer it wrongly). With shared parameters, emulator errors correlated across objects do not average down, so the per-object accuracy target (emulator error <= f sigma_obs) can pass while a shared parameter is still biased. The check is made after the inference instead.
+  - Run the hierarchical inference once per emulator realisation (the realisation method: each realisation one plausible true function). For each shared parameter compare the scatter of the realisations' posterior means with the posterior width (the mean posterior standard deviation). Each mean's Monte Carlo error (sd / sqrt(ESS)) is subtracted from the scatter, so short chains do not raise false alarms. Pass if scatter / width <= 0.1 (as the f = 0.1 rule; a choice, not a derived value). With S realisations the scatter is itself uncertain by about 1 / sqrt(2 (S - 1)).
+  - If it fails: posterior_reference gives every object's emulator inputs at posterior draws (where the joint inference evaluates the emulator); passed to Thresholds(reference=...), further threshold-mode rounds add training runs there, and the check is repeated. The emulator stays general: extra runs only where the inference showed they were needed.
+  - Untested in an active-learning loop (Dec 2026); the toy suite's realisation runs already give the inputs of the check.
+- **References:** none beyond NR-40 / NR-46 (the realisations are NR-40's coherent realisations).
+
+### NR-49 CMD likelihood: realisation and latent methods
+- **Code:** `ale/cmd.py` (`CMDLikelihood` emulator_error "realisation" and "latent", `latent_basis_from`).
+- **Discussed:**
+  - The two correlated-error methods of the toy suite for a population (CMD) likelihood: one realisation s as the emulator (run once per realisation, pool the posteriors), and R latent coefficients (standard normal, in phi as latent_r) scaling the realisations' leading error shapes. Same convention as ale.hierarchy: realisation s is the emulator mean plus its deviation from the realisations' average. Hard class routing only.
+  - The latent basis comes from the likelihood's own realisations at reference stars drawn at prior phi (never the observations), outputs scaled by the spread of the predicted means.
+  - Before the move, toy 3 computed these with its own likelihood and its own realisations; it now uses CMDLikelihood, whose realisations come from its own seed. Results agree in distribution, not run for run.
+- **References:** as NR-38 and NR-46.
+
 ---
 
 ## Part 2 — Deviations and assumptions in the code to review
@@ -473,6 +512,14 @@ Part 1 lists each key: where it is in the code, what was discussed or decided, a
 16. **HMC constants (NR-44).** The covariance regularisation (n/(n+5) Σ̂ + 10⁻³·5/(n+5) I) follows Stan's from memory, not checked against its source. The divergence threshold (energy error > 1000) is Stan's convention. The step-size jitter defaults to ±20%, whereas Stan's default is no jitter: my choice, against periodic trajectories with a fixed length.
 17. **Logit coordinates for every parameter (NR-44).** Every unit-box coordinate is mapped through the logit, including parameters whose prior is broad and far from the box's limits. This is harmless where the density is negligible near the limits, but it changes the geometry the mass matrix has to learn, compared with sampling those parameters directly.
 18. **Single precision in the differentiable predictions (NR-45).** The networks' float32 arithmetic is kept so HMC and the other samplers see the same emulator; the gradient is exact for that float32 function, but the log posterior carries rounding noise of order 10⁻⁶ at |log p| ≈ 10³. This is far below HMC's energy errors, but would matter for a method needing very precise differences of the log posterior.
+19. **One emulator-error method per model (NR-46).** Each HierarchicalModel uses one method; comparing methods means one model (and one sampler run) per method, as the toys do. The realisation method needs one run per realisation, pooled afterwards; the systematic widening of the toys is not part of ALE.
+20. **Prior gradients by finite differences (NR-46).** Step 1e-6 in unit-box coordinates, one-sided at the box edges, zero for flat priors (uniform, log-uniform, the default). Exact for the priors' value; the gradient error is of order 1e-6 relative for smooth priors.
+21. **Continuous parameters only (NR-46).** Every parameter at every level, and every emulator input, must be continuous (HMC and the derived-input functions need it). Discrete or categorical inputs (e.g. an opacity table) would need their own treatment.
+22. **Latent basis from prior draws (NR-46).** The error shapes of the latent method come from the objects' inputs at draws from the parameters' own priors (conditionals not applied), outputs scaled by the median observational error, as in the toy suite; never from the observations.
+23. **Worst-case stop (NR-47).** A run that reaches max_steps returns its chain unconverged, marked "stopped": "max_steps", rather than failing; the caller decides whether to use it (the toys' include_unconverged).
+24. **Prior gradients and HMC reproducibility (NR-46, NR-47).** The parameters' own priors enter the HMC gradient by finite differences (item 20), so a model whose priors were differentiated exactly before (the toy pair problem's power law) gives HMC chains that agree statistically but not to the last digit with the earlier code: HMC trajectories amplify differences of about 1e-6.
+25. **Post-inference threshold (NR-48).** scatter / width <= 0.1 per shared parameter, after removing the Monte Carlo noise of each posterior mean; a choice to review, like f = 0.1.
+26. **CMD realisations (NR-49).** CMDLikelihood draws its realisations through ensemble_view with its own seed (hard routing); hierarchy uses class_predictions with the class mixture. For an emulator without a classifier both give the same kind of realisation; with a classifier, the CMD path routes each synthetic star to its most probable class.
 
 ---
 

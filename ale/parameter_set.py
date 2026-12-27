@@ -30,14 +30,13 @@ A ParameterSet cannot be changed once created. Methods such as
 from __future__ import annotations
 
 import itertools
-import json
 import math
-import os
 from typing import Iterable, Optional, Sequence, Union
 
 import numpy as np
 
 from .parameter import Parameter
+from ._json_files import read_json, write_json
 
 FORMAT_VERSION = 1
 _SAMPLING_METHODS = ("random", "lhs", "sobol", "halton")
@@ -690,13 +689,7 @@ class ParameterSet:
         str
             Path of the written file.
         """
-        filename = f"{name or 'parameter_set'}.param_set"
-        target = filename if path is None else os.fspath(path)
-        if os.path.isdir(target):
-            target = os.path.join(target, filename)
-        with open(target, "w", encoding="utf-8") as f:
-            json.dump(self._to_dict(), f, indent=2)
-        return target
+        return write_json(self._to_dict(), path, f"{name or 'parameter_set'}.param_set")
 
     @classmethod
     def read_parameter_set(cls, path, strict: bool = True) -> "ParameterSet":
@@ -716,13 +709,7 @@ class ParameterSet:
         ValueError
             If the file is not a JSON parameter-set file.
         """
-        path = os.fspath(path)
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise ValueError(f"'{path}' is not a JSON parameter-set file.") from error
-        return cls._from_dict(data, strict=strict)
+        return cls._from_dict(read_json(path, "parameter-set"), strict=strict)
 
     @classmethod
     def from_parameter_files(cls, paths: Sequence, strict: bool = True) -> "ParameterSet":

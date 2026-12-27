@@ -35,8 +35,14 @@ phi; Hogg, Bovy & Lang 2010), taken from a control field, or fixed.
 
 Emulator error must be chosen explicitly (the decision was deferred to the
 inference stage): "none" (the emulator mean), "marginalise" (average the
-likelihood over realisations) or "plugin" (mean probabilities with an
-over-dispersed count model: Dirichlet-multinomial or negative binomial).
+likelihood over realisations), "plugin" (mean probabilities with an
+over-dispersed count model: Dirichlet-multinomial or negative binomial),
+"realisation" (one realisation s as the emulator; run once per realisation
+and pool the posteriors) or "latent" (latent coefficients phi["latent_r"],
+standard normal, scale the realisations' leading error shapes; see
+latent_basis_from). realisation and latent use ale.hierarchy's convention:
+realisation s is the emulator mean plus its deviation from the realisations'
+average.
 
 Methodology (discussed): multinomial vs Poisson, cell areas constant in phi,
 reweighting vs fresh draws, photometric errors and completeness from
@@ -54,7 +60,7 @@ from typing import Callable, Optional, Sequence, Union
 
 import numpy as np
 
-EMULATOR_ERROR = ("none", "marginalise", "plugin")
+EMULATOR_ERROR = ("none", "marginalise", "plugin", "realisation", "latent")
 PATHS = ("reweight", "fresh")
 KINDS = ("multinomial", "poisson")
 
@@ -62,6 +68,23 @@ KINDS = ("multinomial", "poisson")
 # ======================================================================
 # Population distributions (per input; common random numbers via inverse CDFs)
 # ======================================================================
+
+def _registered_log_density(name: str, x, lower: float, upper: float, **kwargs) -> np.ndarray:
+    """
+    ln density per unit x of the registered prior `name` (ale.priors) on [lower, upper], with
+    settings kwargs; -inf outside the bounds. The same densities the parameters' priors use.
+    """
+    from .priors import get_prior
+    spec = get_prior(name)
+    x = np.asarray(x, float)
+    out = np.full(x.shape, -np.inf)
+    inside = (x >= lower) & (x <= upper)
+    if inside.any():
+        if spec.check is not None:
+            spec.check(lower, upper, **kwargs)
+        out[inside] = spec.log_density(x[inside], spec.call_kwargs(lower, upper, kwargs), f"population '{name}'")
+    return out
+
 
 class Distribution:
     """A distribution of one emulator input given population parameters phi (a dict)."""
@@ -92,9 +115,7 @@ class Uniform(Distribution):
         self.lower, self.upper = float(lower), float(upper)
 
     def log_density(self, x, phi):
-        x = np.asarray(x, float)
-        inside = (x >= self.lower) & (x <= self.upper)
-        return np.where(inside, -math.log(self.upper - self.lower), -np.inf)
+        return _registered_log_density("uniform", x, self.lower, self.upper)
 
     def from_uniform(self, u, phi):
         return self.lower + np.asarray(u) * (self.upper - self.lower)
@@ -104,7 +125,8 @@ class PowerLaw(Distribution):
     """
     p(m) proportional to m^-alpha on [lower, upper] (e.g. a Salpeter IMF,
     alpha = 2.35; Salpeter 1955). ``alpha`` is the name of the phi entry (or
-    a number).
+    a number). Note the sign: this is the registered "power-law" prior with
+    exponent = -alpha (the prior is written x^exponent).
     """
 
     def __init__(self, alpha: Union[str, float], lower: float, upper: float):
@@ -113,17 +135,8 @@ class PowerLaw(Distribution):
     def _a(self, phi):
         return float(phi[self.alpha]) if isinstance(self.alpha, str) else float(self.alpha)
 
-    def _norm(self, a):
-        if abs(a - 1.0) < 1e-12:
-            return math.log(math.log(self.upper / self.lower))
-        return math.log((self.upper ** (1 - a) - self.lower ** (1 - a)) / (1 - a))
-
     def log_density(self, x, phi):
-        a = self._a(phi)
-        x = np.asarray(x, float)
-        inside = (x >= self.lower) & (x <= self.upper)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            return np.where(inside, -a * np.log(x) - self._norm(a), -np.inf)
+        return _registered_log_density("power-law", x, self.lower, self.upper, exponent=-self._a(phi))
 
     def from_uniform(self, u, phi):
         a = self._a(phi)
@@ -150,10 +163,8 @@ class Gaussian(Distribution):
         return get(self.mu), get(self.sigma)
 
     def log_density(self, x, phi):
-        from scipy.stats import truncnorm
         mu, s = self._p(phi)
-        a, b = (self.lower - mu) / s, (self.upper - mu) / s
-        return truncnorm.logpdf(np.asarray(x, float), a, b, loc=mu, scale=s)
+        return _registered_log_density("gaussian", x, self.lower, self.upper, central_value=mu, central_err=s)
 
     def from_uniform(self, u, phi):
         from scipy.stats import truncnorm
@@ -296,8 +307,13 @@ class CMDLikelihood:
         dict of physical outputs (name -> (n,) array) -> (n, 2) CMD positions,
         e.g. (B - V, V + distance modulus + A_V). Distance and extinction are
         fixed and applied here.
-    emulator_error : {"none", "marginalise", "plugin"}
+    emulator_error : {"none", "marginalise", "plugin", "realisation", "latent"}
         Required (no default; see the module docstring).
+    realisation : int, optional
+        The realisation (0 .. n_realisations - 1) used by emulator_error="realisation".
+    latent_weights : (n_realisations, R) array, optional
+        The latent method's basis weights (hierarchy.latent_basis, e.g. from
+        latent_basis_from); phi then needs "latent_0" .. "latent_{R-1}".
     kind : {"multinomial", "poisson"}, optional
         Default "multinomial".
     path : {"reweight", "fresh"}, optional
@@ -335,7 +351,7 @@ class CMDLikelihood:
                  proposal=None, proposal_phi: Optional[dict] = None, photometric_error: Optional[Callable] = None,
                  completeness: Optional[Callable] = None, n_error_draws: int = 20, contamination="fit",
                  control=None, total="fit", n_realisations: int = 30, classes: str = "hard",
-                 min_n_eff: float = 1000.0, rng=0):
+                 min_n_eff: float = 1000.0, rng=0, realisation: Optional[int] = None, latent_weights=None):
         if emulator_error not in EMULATOR_ERROR:
             raise ValueError(f"emulator_error must be one of {EMULATOR_ERROR} (a required choice).")
         if kind not in KINDS:
@@ -344,6 +360,21 @@ class CMDLikelihood:
             raise ValueError(f"path must be one of {PATHS}.")
         if classes not in ("hard", "marginalised"):
             raise ValueError("classes must be 'hard' or 'marginalised'.")
+        if emulator_error in ("realisation", "latent") and classes != "hard":
+            raise ValueError("emulator_error 'realisation' and 'latent' need classes='hard'.")
+        if emulator_error in ("realisation", "latent") and int(n_realisations) < 2:
+            raise ValueError("emulator_error 'realisation' and 'latent' need at least 2 realisations.")
+        if emulator_error == "realisation" and (realisation is None or not 0 <= int(realisation) < int(n_realisations)):
+            raise ValueError("emulator_error='realisation' needs realisation in 0 .. n_realisations - 1.")
+        if emulator_error == "latent":
+            if latent_weights is None:
+                raise ValueError("emulator_error='latent' needs latent_weights (see latent_basis_from).")
+            latent_weights = np.asarray(latent_weights, float)
+            if latent_weights.ndim != 2 or latent_weights.shape[0] != int(n_realisations):
+                raise ValueError("latent_weights must have shape (n_realisations, R).")
+        self.realisation = None if realisation is None else int(realisation)
+        self.latent_weights = latent_weights
+        self._latent_view = None
         self.cells, self.emulator, self.population = cells, emulator, population
         self.magnitudes, self.emulator_error, self.kind, self.path = magnitudes, emulator_error, kind, path
         self.photometric_error, self.completeness = photometric_error, completeness
@@ -371,22 +402,55 @@ class CMDLikelihood:
             else:
                 self.theta = proposal.sample(self.proposal_phi, uniforms=self._uniforms)
                 self.log_q = proposal.log_density(self.theta, self.proposal_phi)
-            self.A = self._cell_matrices(self.theta)
+            # the latent method's positions depend on phi (its coefficients): its cell matrices are made per call
+            self.A = None if emulator_error == "latent" else self._cell_matrices(self.theta)
 
     # ------------------------------------------------------------------
 
-    def _positions(self, theta):
-        """(R, n, C', 2) CMD positions and (R, n, C') weights per realisation (and class, if marginalised)."""
+    def _view(self, theta):
         from .active.view import ensemble_view
-        R = self.n_realisations
-        view = ensemble_view(self.emulator, theta, max(R, 1), self._view_seed,
+        return ensemble_view(self.emulator, theta, max(self.n_realisations, 1), self._view_seed,
                              class_samples=False, experts=self.classes == "marginalised")
+
+    def _latent_stack(self, theta, phi):
+        """(1, n, K) outputs mean + sum_r z_r phi_r at theta, for the latent coefficients in phi."""
+        if self.path == "reweight":
+            if self._latent_view is None:                  # theta is fixed: one emulator call, kept
+                self._latent_view = self._view(theta)
+            view = self._latent_view
+        else:
+            view = self._view(theta)
+        R = self.latent_weights.shape[1]
+        z = np.array([float(phi[f"latent_{r}"]) for r in range(R)])
+        shapes = np.einsum("sr,snk->rnk", self.latent_weights, view.deviations[:self.n_realisations])
+        return (view.mean + np.einsum("r,rnk->nk", z, shapes))[None]
+
+    def latent_basis_from(self, theta_reference, R: int = 3):
+        """
+        Latent basis weights (n_realisations, R) and the variance fraction captured, from the
+        emulator's realisations at reference inputs (e.g. synthetic stars drawn at prior phi,
+        never from the observations); outputs scaled by the spread of the predicted means.
+        """
+        from .hierarchy import latent_basis
+        view = self._view(np.asarray(theta_reference))
+        ok = np.all(np.isfinite(view.mean), axis=1)
+        scale = np.nanstd(view.mean[ok], axis=0)
+        return latent_basis(view.deviations[:self.n_realisations][:, ok], np.where(scale > 0, scale, 1.0), R)
+
+    def _positions(self, theta, stacks=None):
+        """(R, n, C', 2) CMD positions and (R, n, C') weights per realisation (and class, if marginalised)."""
+        R = self.n_realisations
         outputs = self.emulator.outputs.regression_outputs
-        if self.emulator_error == "none":
+        view = None if stacks is not None else self._view(theta)
+        if stacks is not None:
+            pass                                                            # given (the latent outputs)
+        elif self.emulator_error == "none":
             stacks = view.mean[None]                                        # (1, n, K)
+        elif self.emulator_error == "realisation":
+            stacks = (view.mean + view.deviations[self.realisation])[None]  # one fixed realisation
         else:
             stacks = view.samples[:R]
-        if self.classes == "marginalised" and view.expert_samples is not None:
+        if view is not None and self.classes == "marginalised" and view.expert_samples is not None:
             E = view.mean[None, :, None, :] if self.emulator_error == "none" else view.expert_samples[:R]
             if self.emulator_error == "none":
                 E = np.nanmean(view.expert_samples, axis=0)[None]
@@ -402,10 +466,10 @@ class CMDLikelihood:
         weights = np.where(np.all(np.isfinite(pos), axis=-1), weights, 0.0)
         return pos, weights
 
-    def _cell_matrices(self, theta):
+    def _cell_matrices(self, theta, stacks=None):
         """Per realisation, the sparse (n, B) matrix of completeness-weighted cell probabilities A_ib."""
         from scipy.sparse import coo_matrix
-        pos, w = self._positions(theta)
+        pos, w = self._positions(theta, stacks)
         n, B = len(theta), self.cells.n_cells
         out = []
         for r in range(pos.shape[0]):
@@ -440,11 +504,12 @@ class CMDLikelihood:
                 warnings.warn(f"Reweighting effective sample size {self.last_n_eff:.0f} < {self.min_n_eff:.0f}: "
                               "the population is too narrow for the fixed sample; use path='fresh'.",
                               RuntimeWarning, stacklevel=2)
-            A = self.A
+            A = self.A if self.emulator_error != "latent" else \
+                self._cell_matrices(self.theta, self._latent_stack(self.theta, phi))
         else:
             theta = self.population.sample(phi, uniforms=self._uniforms)
             w = np.ones(len(theta))
-            A = self._cell_matrices(theta)
+            A = self._cell_matrices(theta, self._latent_stack(theta, phi) if self.emulator_error == "latent" else None)
             self.last_n_eff = float(len(theta))
         out = np.empty((len(A), self.cells.n_cells))
         for r, matrix in enumerate(A):
@@ -482,7 +547,7 @@ class CMDLikelihood:
         P = self._contaminated(self.cell_probabilities(phi), phi)
         if not np.all(np.isfinite(P)):
             return -np.inf
-        if self.emulator_error in ("none",) or P.shape[0] == 1:
+        if self.emulator_error in ("none", "realisation", "latent") or P.shape[0] == 1:
             return float(self._single(P[0], phi))
         if self.emulator_error == "marginalise":
             ll = self._single(P, phi)

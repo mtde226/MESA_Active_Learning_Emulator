@@ -49,9 +49,7 @@ from __future__ import annotations
 
 import bisect
 import importlib
-import json
 import math
-import os
 import warnings
 from dataclasses import dataclass, field, fields
 from typing import Callable, Optional, Union
@@ -59,6 +57,7 @@ from typing import Callable, Optional, Union
 import numpy as np
 
 from .priors import PriorSpec, _make_spec, _registered_name_for, get_prior
+from ._json_files import read_json, write_json
 
 
 FORMAT_VERSION = 1
@@ -1191,12 +1190,7 @@ class Parameter:
         """
         if not self.name:
             raise ValueError("Cannot save a Parameter without a name.")
-        target = os.fspath(path) if path is not None else f"{self.name}.param"
-        if os.path.isdir(target):
-            target = os.path.join(target, f"{self.name}.param")
-        with open(target, "w", encoding="utf-8") as f:
-            json.dump(self._to_dict(), f, indent=2)
-        return target
+        return write_json(self._to_dict(), path, f"{self.name}.param")
 
     @classmethod
     def read_parameter(cls, file_path, strict: bool = True) -> "Parameter":
@@ -1217,10 +1211,4 @@ class Parameter:
             If the file is not a JSON parameter file, or the prior cannot be
             restored.
         """
-        file_path = os.fspath(file_path)
-        try:
-            with open(file_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise ValueError(f"'{file_path}' is not a JSON parameter file.") from error
-        return cls._from_dict(data, strict=strict)
+        return cls._from_dict(read_json(file_path, "parameter"), strict=strict)
