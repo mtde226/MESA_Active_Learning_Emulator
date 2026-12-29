@@ -1423,6 +1423,28 @@ class EmulatorComponent:
         mean_t = z_mean * [s.scale for s in rset.scalings] + [s.offset for s in rset.scalings]
         return mean_t, self.outputs.denormalize_std(z_std, rset.scalings)
 
+    def _normalised_samples(self, key, X, n_samples, rng, coverage=None, calibrated=True):
+        """
+        Realisations of regressor `key` at encoded inputs X in normalised units, (S, n, K): the
+        algorithm's samples with each deviation from the regressor's prediction scaled by the
+        calibration factor (the calibration chosen by coverage). S can be below n_samples for
+        algorithms with a fixed number of natural samples. The one place realisations are made
+        (predict_samples, class_predictions and active.view.ensemble_view use it).
+        """
+        rset = self.regressor_sets[key]
+        z = rset.regressor.predict_samples(X, n_samples, rng)
+        calibration = self._pick_calibration(rset, coverage) if calibrated else None
+        if calibration is not None:
+            centre = rset.regressor.predict(X)
+            z = centre + (z - centre) * calibration.factors
+        return z
+
+    def _transformed_samples(self, key, X, n_samples, rng, coverage=None):
+        """_normalised_samples in the transformed space (physical units, or dex for log outputs)."""
+        rset = self.regressor_sets[key]
+        z = self._normalised_samples(key, X, n_samples, rng, coverage)
+        return z * [sc.scale for sc in rset.scalings] + [sc.offset for sc in rset.scalings]
+
     def _truth_transformed(self, Y):
         """Physical targets to the transformed space, column by column (NaN stays NaN)."""
         return np.column_stack([o.transform(Y[:, j]) for j, o in enumerate(self.outputs.regression_outputs)])
@@ -1676,13 +1698,7 @@ class EmulatorComponent:
                 matrix = np.eye(n_out) if correlation is None else correlation.matrix
                 cov[rows, k] = sd[:, :, None] * matrix * sd[:, None, :]
             if n_samples > 0:
-                rset = self.regressor_sets[key]
-                z = rset.regressor.predict_samples(X[rows], n_samples, rng)
-                calibration = self._pick_calibration(rset, coverage)
-                if calibration is not None:
-                    centre = rset.regressor.predict(X[rows])
-                    z = centre + (z - centre) * calibration.factors
-                t = z * [sc.scale for sc in rset.scalings] + [sc.offset for sc in rset.scalings]
+                t = self._transformed_samples(key, X[rows], n_samples, rng, coverage)
                 if samples_out is None:
                     samples_out = np.full((t.shape[0], n, C, n_out), np.nan)
                 m_s = min(t.shape[0], samples_out.shape[0])
@@ -1765,11 +1781,7 @@ class EmulatorComponent:
         filled = 0
         for key, rows in self._groups(route, n):
             rset = self.regressor_sets[key]
-            z = rset.regressor.predict_samples(X[rows], n_samples, rng)
-            calibration = self._pick_calibration(rset, coverage) if calibrated else None
-            if calibration is not None:
-                centre = rset.regressor.predict(X[rows])
-                z = centre + (z - centre) * calibration.factors
+            z = self._normalised_samples(key, X[rows], n_samples, rng, coverage, calibrated)
             m = z.shape[0]
             out[:m, rows] = self.outputs.denormalize(z.reshape(-1, n_out), rset.scalings).reshape(m, rows.size, n_out)
             filled = max(filled, m)

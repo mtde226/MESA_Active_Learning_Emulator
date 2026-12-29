@@ -122,12 +122,7 @@ def ensemble_view(emulator, values, n_samples: int = 600, seed: int = 0, class_s
             if covariance:
                 matrix = np.eye(K) if rset.correlation is None else rset.correlation.matrix
                 cov[rows[sub]] = s_t[:, :, None] * matrix * s_t[:, None, :]
-            z = rset.regressor.predict_samples(Xs, n_samples, seed)
-            calibration = component._pick_calibration(rset, coverage)
-            if calibration is not None:
-                centre = rset.regressor.predict(Xs)
-                z = centre + (z - centre) * calibration.factors
-            t = z * [sc.scale for sc in rset.scalings] + [sc.offset for sc in rset.scalings]
+            t = component._transformed_samples(key, Xs, n_samples, seed, coverage)
             if samples is None:
                 samples = np.full((t.shape[0], n, K), np.nan)
             m = min(t.shape[0], samples.shape[0])
@@ -135,13 +130,7 @@ def ensemble_view(emulator, values, n_samples: int = 600, seed: int = 0, class_s
             has_regressor[rows[sub]] = True
         if experts and C and component.has_classifier:
             for k, key in component.covered.items():
-                rset = component.regressor_sets[key]
-                z = rset.regressor.predict_samples(X, n_samples, seed)
-                calibration = component._pick_calibration(rset, coverage)
-                if calibration is not None:
-                    centre = rset.regressor.predict(X)
-                    z = centre + (z - centre) * calibration.factors
-                t = z * [sc.scale for sc in rset.scalings] + [sc.offset for sc in rset.scalings]
+                t = component._transformed_samples(key, X, n_samples, seed, coverage)
                 if expert is None:
                     expert = np.full((t.shape[0], n, C, K), np.nan)
                 m = min(t.shape[0], expert.shape[0])
