@@ -2218,6 +2218,17 @@ class EmulatorComponent:
                                                 for c, r in report["regression_by_coverage"]]
         return report
 
+    def set_device(self, device) -> None:
+        """
+        Run this component's neural networks (and sparse GPs) on `device` ("cpu", "cuda",
+        "cuda:1" or "auto") from now on, e.g. after loading a model trained on another device.
+        Predictions are the same functions on every device (dropout masks are drawn on the CPU),
+        up to floating-point rounding. Not saved: a loaded model uses the device it was trained on.
+        """
+        _set_device(self.classifier, device)
+        for rset in (self.regressor_sets or {}).values():
+            _set_device(rset.regressor, device)
+
     def save(self, directory) -> str:
         """
         Save into a directory (created if needed): component.json plus one
@@ -2343,3 +2354,13 @@ class EmulatorComponent:
         component._used_runs = {"training": set(runs["training"]), "validation": set(runs["validation"])}
         component._test_runs = set(runs["test"])
         return component
+
+
+def _set_device(model, device) -> None:
+    """Set the device of an algorithm, or of every member of an ensemble (other algorithms ignore it)."""
+    if model is None:
+        return
+    for member in getattr(model, "members", None) or ():
+        _set_device(member, device)
+    if hasattr(model, "device_option"):
+        model.device_option = None if device is None else str(device)

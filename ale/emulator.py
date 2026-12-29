@@ -926,6 +926,16 @@ class Emulator:
     # Saving and loading
     # ------------------------------------------------------------------
 
+    def set_device(self, device) -> None:
+        """
+        Run every component's neural networks (and sparse GPs) on `device` ("cpu", "cuda",
+        "cuda:1" or "auto") from now on (EmulatorComponent.set_device). Optional: models run on
+        the device they were trained on unless this is called. Inputs and results stay NumPy
+        arrays (or tensors on the caller's device for torch_predictions).
+        """
+        for component in (self.components.values() if isinstance(self.components, dict) else self.components):
+            component.set_device(device)
+
     def save(self, directory) -> str:
         """
         Save into a directory: emulator.json (settings, run roles), the data

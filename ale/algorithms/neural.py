@@ -495,7 +495,7 @@ class NeuralNetworkRegressor(_NeuralBase, Regressor):
         """predict_moments for a tensor of encoded inputs (n, n_inputs): (mean, variance), float64 tensors."""
         passes = self.options["mc_dropout_samples"]
         raw = self._torch_passes(x, passes, self._seed(7))
-        samples = self._torch_member_outputs(raw).reshape((-1, x.shape[0], self.n_outputs)).double()
+        samples = self._torch_member_outputs(raw).reshape((-1, x.shape[0], self.n_outputs)).double().to(x.device)
         if samples.shape[0] == 1:
             return samples[0], torch.zeros_like(samples[0])
         return samples.mean(dim=0), samples.var(dim=0, unbiased=False)
@@ -507,8 +507,8 @@ class NeuralNetworkRegressor(_NeuralBase, Regressor):
             n_passes = max(1, math.ceil(n_samples / members))
             seed = int(np.random.default_rng(rng).integers(2 ** 62))
             out = self._torch_member_outputs(self._torch_passes(x, n_passes, seed))
-            return out.reshape((-1,) + tuple(out.shape[-2:]))[:n_samples].double()
-        return self._torch_member_outputs(self._torch_passes(x, 0, 0)[0]).double()
+            return out.reshape((-1,) + tuple(out.shape[-2:]))[:n_samples].double().to(x.device)
+        return self._torch_member_outputs(self._torch_passes(x, 0, 0)[0]).double().to(x.device)
 
     def _state_info(self):
         return {**Regressor._state_info(self), "history": self.history, "warm_started": self.warm_started}

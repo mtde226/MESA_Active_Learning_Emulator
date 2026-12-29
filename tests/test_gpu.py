@@ -102,6 +102,19 @@ class TestComponentAndEmulator:
         assert component.status == "fitted"
         assert next(component.regressor_sets[0].regressor.module.parameters()).device.type == "cuda"
 
+    def test_set_device_moves_a_trained_component(self):
+        frame = tracks(60, seed=1)
+        component = EmulatorComponent(INPUTS.without("network"), OUTPUTS, regressor=nn("cpu"),
+                                      classifier=nn("cpu"), min_runs=5, random_state=0)
+        X = frame[["mass", "age"]].to_numpy(float)
+        component.fit(X, frame[["logL", "R"]].to_numpy(float),
+                      frame["run"].to_numpy(object), frame["phase"].to_numpy(object))
+        on_cpu = component.predict(X[:20]).mean
+        component.set_device("cuda")
+        on_gpu = component.predict(X[:20]).mean
+        assert next(component.regressor_sets[0].regressor.module.parameters()).device.type == "cuda"
+        np.testing.assert_allclose(on_gpu, on_cpu, rtol=1e-4, atol=1e-5)
+
     def test_emulator_on_one_gpu_with_warm_start(self):
         em = Emulator(INPUTS, OUTPUTS, split_by=["network"], run_id="run", regressor=nn("auto"),
                       classifier=nn("auto"), devices=["cuda:0"], warm_start_epochs=20, random_state=0)
