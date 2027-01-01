@@ -8,7 +8,7 @@ import pytest
 
 from ale import Parameter, ParameterSet
 from ale.active import gradient_error
-from ale.hierarchy import (HierarchicalModel, METHODS, array_module, latent_parts, ll_average, ll_block,
+from ale.hierarchy import (HierarchicalModel, METHODS, array_module, latent_parts, ll_average, ll_block, predictions,
                            ll_independent, ll_joint, ll_latent, ll_realisation)
 
 torch = pytest.importorskip("torch")
@@ -245,3 +245,137 @@ class TestLikelihoods:
 def test_array_module():
     assert array_module(np.zeros(2)) is np
     assert array_module(torch.zeros(2)) is torch
+
+
+class TwoPhaseEmulator:
+    """
+    Two classes split at x0 = 0 (classifier probability of D: sigmoid(x0 / width)); class D's
+    outputs jump by `jump` from class C's. Each class has its own fixed realisations.
+    """
+
+    def __init__(self, D=2, K=2, S=40, jump=(2.0, -1.0), width=0.2, seed=0):
+        rng = np.random.default_rng(seed)
+        self.A = rng.normal(size=(K, D))
+        self.jump = np.asarray(jump, float)
+        self.B = 0.05 * rng.normal(size=(2, S, K, D))          # (class, S, K, D)
+        self.cov = np.diag(np.full(K, 0.01))
+        self.width = width
+        self.inputs = ParameterSet([Parameter(f"x{i}", lower=-5, upper=5) for i in range(D)])
+
+    def class_predictions(self, X, coverage=None, covariance=True, n_samples=0, rng=0, warn=True):
+        from ale.emulator import ClassPrediction
+        m, K = X.shape[0], self.A.shape[0]
+        p_d = 1.0 / (1.0 + np.exp(-X[:, 0] / self.width))
+        base = X @ self.A.T
+        mean = np.stack([base, base + self.jump], axis=1)                       # (m, 2, K)
+        samples = None
+        if n_samples:
+            samples = mean[None] + np.einsum("cskd,md->smck", self.B[:, :n_samples], X)
+        return ClassPrediction(classes=("C", "D"), output_names=tuple(f"y{k}" for k in range(K)),
+                               probabilities=np.stack([1 - p_d, p_d], axis=1), kept=np.ones((m, 2), bool),
+                               mean=mean, std=np.broadcast_to(np.sqrt(np.diag(self.cov)), (m, 2, K)).copy(),
+                               covariance=np.broadcast_to(self.cov, (m, 2, K, K)).copy(), samples=samples,
+                               has_component=np.ones(m, bool), combination=np.array([{}] * m, dtype=object))
+
+
+def _normal_logpdf(y, f, var):
+    return float(np.sum(-0.5 * ((y - f) ** 2 / var + np.log(var) + math.log(2 * math.pi))))
+
+
+class TestSeveralClasses:
+    """Each object's output is one class's function (probability w_c), not a blend of them [NR-46]."""
+
+    def setup(self, J=3, seed=4):
+        em = TwoPhaseEmulator()
+        rng = np.random.default_rng(seed)
+        X = rng.uniform(-0.4, 0.4, size=(2, J, 2))             # (n points, J objects, D): near the boundary
+        pred = predictions(em, X, True, 40, 0)
+        y = rng.normal(size=(J, 2))
+        sig = np.full((J, 2), 0.1)
+        return em, X, pred, y, sig
+
+    def test_object_covariance_is_the_mixture_covariance(self):
+        em, X, pred, y, sig = self.setup()
+        S = pred["dev"].shape[0]
+        for i in range(2):
+            for j in range(3):
+                w, mc, dc = pred["w"][i, j], pred["mean_c"][i, j], pred["dev_c"][:, i, j]
+                mu = w @ mc
+                want = sum(w[c] * (dc[:, c].T @ dc[:, c] / (S - 1) + np.outer(mc[c] - mu, mc[c] - mu)) for c in range(2))
+                d = pred["dev"][:, i, j]
+                got = d.T @ d / (S - 1) + pred["within_fix"][i, j]
+                np.testing.assert_allclose(got, want, atol=1e-12)
+                np.testing.assert_allclose(mu, pred["mean"][i, j], atol=1e-12)
+
+    def test_average_and_realisation_are_class_mixtures(self):
+        em, X, pred, y, sig = self.setup()
+        S = pred["dev"].shape[0]
+        for i in range(2):
+            per_s = []
+            for s in range(S):
+                total = 0.0
+                for j in range(3):
+                    terms = [math.log(pred["w"][i, j, c]) + _normal_logpdf(y[j], pred["mean_c"][i, j, c] +
+                                                                          pred["dev_c"][s, i, j, c], sig[j] ** 2)
+                             for c in range(2)]
+                    total += np.logaddexp(*terms)
+                per_s.append(total)
+            per_s = np.array(per_s)
+            assert ll_realisation(pred, y, sig, 5)[i] == pytest.approx(per_s[5], abs=1e-9)
+            want = np.logaddexp.reduce(per_s) - math.log(S)
+            assert ll_average(pred, y, sig)[i] == pytest.approx(want, abs=1e-9)
+
+    def test_latent_is_a_class_mixture(self):
+        em, X, pred, y, sig = self.setup()
+        S = pred["dev"].shape[0]
+        W = np.random.default_rng(0).normal(size=(S, 2)) / math.sqrt(S - 1)
+        z = np.array([[0.3, -0.7], [1.1, 0.2]])
+        got = ll_latent(pred, y, sig, z, W)
+        for i in range(2):
+            total = 0.0
+            for j in range(3):
+                terms = []
+                for c in range(2):
+                    dc = pred["dev_c"][:, i, j, c]                   # (S, K)
+                    phi = W.T @ dc                                    # (R, K)
+                    left = np.maximum((dc ** 2).sum(0) / (S - 1) - (phi ** 2).sum(0), 0.0)
+                    f = pred["mean_c"][i, j, c] + z[i] @ phi
+                    terms.append(math.log(pred["w"][i, j, c]) + _normal_logpdf(y[j], f, sig[j] ** 2 + left))
+                total += np.logaddexp(*terms)
+            assert got[i] == pytest.approx(total, abs=1e-9)
+
+    def test_joint_equals_one_dense_block(self):
+        em, X, pred, y, sig = self.setup()
+        np.testing.assert_allclose(ll_joint(pred, y, sig), ll_block(pred, y, sig, [np.arange(3)]), atol=1e-8)
+
+    def test_no_penalty_beyond_the_class_probability_at_a_jump(self):
+        """
+        Data from class D at the boundary (w_D = 1/2): the likelihood is ln 2 below its value with
+        w_D = 1, as for a mixture, not lower by the jump (the old blend: (jump/2)^2 / (2 sig^2) ~ 200).
+        """
+        em = TwoPhaseEmulator(jump=(2.0, -1.0), width=0.2)
+        sig = np.full((1, 2), 0.05)
+        pred = predictions(em, np.array([[[0.0, 0.3]]]), True, 40, 0)
+        assert pred["w"][0, 0, 1] == pytest.approx(0.5)
+        y = pred["mean_c"][0, :, 1]                              # class D's mean output, (1, K)
+        only_d = dict(pred, w=np.array([[[0.0, 1.0]]]))
+        for ll in (lambda p: ll_average(p, y, sig), lambda p: ll_realisation(p, y, sig, 0),
+                   lambda p: ll_latent(p, y, sig, np.zeros((1, 2)), np.eye(40)[:, :2] / math.sqrt(39))):
+            assert ll(only_d)[0] - ll(pred)[0] == pytest.approx(math.log(2), abs=0.01)
+
+    def test_one_class_has_no_correction(self):
+        pred = predictions(FakeEmulator(), np.random.default_rng(0).uniform(-1, 1, (2, 3, 2)), True, 8, 0)
+        assert "within_fix" not in pred
+        np.testing.assert_array_equal(pred["dev_c"][..., 0, :], pred["dev"])
+
+    def test_model_runs_with_several_classes(self):
+        em = TwoPhaseEmulator()
+        y = np.random.default_rng(2).normal(size=(4, 2))
+        for method in METHODS:
+            model = HierarchicalModel(em, observations(y, np.full((4, 2), 0.2)),
+                                      objects=ParameterSet([Parameter("x0", lower=-1, upper=1),
+                                                            Parameter("x1", lower=-1, upper=1)]),
+                                      method=method, n_realisations=40, realisation=1 if method == "realisation" else None,
+                                      latent_R=2, latent_reference=50, latent_rng=1)
+            ll = model.log_likelihood(model.from_unit(np.random.default_rng(3).random((5, model.n_dim))))
+            assert ll.shape == (5,) and np.all(np.isfinite(ll))

@@ -406,7 +406,7 @@ Part 1 lists each key: where it is in the code, what was discussed or decided, a
 
 ### NR-41 Mixture moments: within and between variance
 - **Code:** `algorithms.base.mixture_moments`; `emulator.class_mixture`.
-- **Discussed:** The within-class variance is the experts' own variance; the between-class variance is their probability-weighted disagreement (the law of total variance). Combining both in the inference likelihood is planned. [summary]
+- **Discussed:** The within-class variance is the experts' own variance; the between-class variance is their probability-weighted disagreement (the law of total variance). Combining both in the inference likelihood is planned. [summary] The hierarchical model's likelihoods use both (NR-46), and the CMD likelihood's classes="marginalised" deposits each class's position with weight w_c.
 - **References:** Lakshminarayanan et al. (2017), NR-10 (mixture moments of an ensemble).
 
 ### NR-42 Training processes per device
@@ -459,6 +459,11 @@ Part 1 lists each key: where it is in the code, what was discussed or decided, a
   - Optional hierarchical priors (group_conditional, object_conditional): e.g. a cluster's age drawn from a population distribution. These must include their normalising terms whenever they depend on sampled parameters (e.g. -log sigma for a sampled width), or those parameters are biased.
   - The emulator-error methods of the toy suite (independent, block, joint, average, realisation, latent), with coherent realisations shared by every object (NR-40). Checked against the toy code: equal log posteriors (to 1e-16, differences between points) for the true function and all six methods on toy 4's pair problem; HMC on the 1-pair problem reproduces the toy posterior.
   - Gradients for HMCSampler (NR-44) by autograd through the inputs, conditionals, likelihood and differentiable predictions (NR-45); the parameters' own priors by central differences in unit-box coordinates (they are one-dimensional and any registered prior is allowed).
+  - Several classes (a phase classifier and one regressor per class). An object's output is one class's function, with probability w_c (the class mixture, NR-41), not a weighted average of the classes' functions. So, in each realisation s:
+    - average, realisation and latent use each object's class mixture, sum_c w_c N(y_j; mu_c + dev_c^(s), sigma_j^2) (latent: each class's own error shapes, from the same basis weights), multiplied over objects;
+    - block and joint use a Gaussian whose covariance has, for each object, the within-class part sum_c w_c Cov_s(dev_c) and the between-class part sum_c w_c (mu_c - mu)(mu_c - mu)^T; between objects, the covariance of the class-weighted deviations (the objects' classes are independent given the parameters);
+    - independent is unchanged (the mixture's mean and full covariance, a single Gaussian).
+  - Correction (Dec 2026): the first version blended each realisation over the classes with fixed weights, f^(s) = sum_c w_c f_c^(s). Its deviations lose the between-class variance entirely and scale the within-class variance by w_c^2 rather than w_c. Near a jump between classes, data from one class were then penalised by about (1 - w)^2 |jump|^2 / (2 sigma^2) instead of ln w: toy 5's block, joint, average, realisation and latent posteriors next to the jump came out about 0.6x the truth posterior's width and shifted by 1.0-1.6 of its standard deviations (3 trials per placement). Results with one class are unchanged (identical log likelihoods for all six methods).
 - **References:**
   - Gelman, A., Carlin, J. B., Stern, H. S., Dunson, D. B., Vehtari, A. & Rubin, D. B. (2013). *Bayesian Data Analysis*, 3rd ed., ch. 5 "Hierarchical models" (p. 101). CRC Press. http://www.stat.columbia.edu/~gelman/book/ [verified]
 

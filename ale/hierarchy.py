@@ -62,6 +62,13 @@ Emulator error (one method per model, as in the toy suite [NR-46]):
 The realisations are coherent and shared by every object: realisation s is one
 fixed function of the inputs, set by `seed` (NR-40).
 
+With several classes (a phase classifier), each object's output is one class's
+function, with the class probability w_c, not a blend of the classes' functions:
+average, realisation and latent use each object's class mixture
+sum_c w_c N(y; f_c^(s), sigma^2) in every realisation; block and joint add the
+between-class covariance sum_c w_c (mu_c - mu)(mu_c - mu)^T to each object's own
+covariance (NR-46).
+
 Sampling is in the unit box of all parameters (from_unit / to_unit), as for the
 samplers in ale.active.samplers: log_prob for StretchSampler, log_parts for
 ParallelTempering and SMC, log_prob_and_grad for HMCSampler. Every parameter
@@ -138,12 +145,66 @@ def _from_unit_torch(u, lower, upper, log_space):
 
 
 # ----------------------------------------------------------------------
-# Likelihoods (numpy and torch versions line for line). pred: mean (n, J, K),
-# cov (n, J, K, K), dev (S, n, J, K) deviations of the realisations from their mean.
+# Likelihoods (numpy and torch versions line for line). pred (see predictions):
+#   mean (n, J, K), cov (n, J, K, K): the class mixture's mean and full covariance;
+#   w (n, J, C): class weights; mean_c (n, J, C, K): each class's mean;
+#   dev_c (S, n, J, C, K): each class's realisations' deviations from their mean;
+#   dev (S, n, J, K) = sum_c w_c dev_c (only the cross-object correlations use it);
+#   within_fix (n, J, K, K) or absent: the part of an object's own covariance that dev
+#   misses (zero for one class).
+# With several classes, an object's output is one class's function, with probability
+# w_c, not a weighted average of the classes' functions [NR-46].
 # ----------------------------------------------------------------------
 
 def _eye(xp, k, like):
     return np.eye(k) if xp is np else xp.eye(k, dtype=like.dtype)
+
+
+def _log_weights(w):
+    """ln w, -inf where w = 0 (numpy or torch)."""
+    xp = array_module(w)
+    if xp is np:
+        with np.errstate(divide="ignore"):
+            return np.where(w > 0, np.log(np.where(w > 0, w, 1.0)), -np.inf)
+    return xp.where(w > 0, xp.log(xp.where(w > 0, w, xp.ones_like(w))), xp.full_like(w, -math.inf))
+
+
+def _logsumexp(a, axis):
+    """ln sum exp along axis; -inf where every term is -inf (numpy or torch)."""
+    xp = array_module(a)
+    if xp is not np:
+        return xp.logsumexp(a, dim=axis)
+    m = np.max(a, axis=axis, keepdims=True)
+    safe = np.where(np.isfinite(m), m, 0.0)
+    with np.errstate(divide="ignore"):
+        out = np.log(np.sum(np.exp(a - safe), axis=axis)) + np.squeeze(safe, axis=axis)
+    return np.where(np.isfinite(np.squeeze(m, axis=axis)), out, np.squeeze(m, axis=axis))
+
+
+def _with_classes(pred):
+    """pred with the class fields; a single-class dict (mean, dev only) gets w = 1, mean_c, dev_c."""
+    if "mean_c" in pred:
+        return pred
+    xp = array_module(pred["mean"])
+    n, J, _ = pred["mean"].shape
+    one = np.ones((n, J, 1)) if xp is np else xp.ones((n, J, 1), dtype=pred["mean"].dtype)
+    out = dict(pred, w=pred.get("w", one), mean_c=pred["mean"][:, :, None, :])
+    if pred.get("dev") is not None:
+        out["dev_c"] = pred["dev"][..., None, :]
+    return out
+
+
+def _class_mixture_ll(pred, y, sig, f_c, extra_var=None):
+    """
+    sum over objects of ln sum_c w_c N(y_j; f_c[..., j, c, :], sig_j^2 + extra_var): each
+    object is in one class with probability w_c. f_c (..., n, J, C, K); returns (..., n).
+    """
+    var = (sig ** 2)[:, None, :]                                       # (J, 1, K)
+    if extra_var is not None:
+        var = var + extra_var
+    lw = _log_weights(pred["w"])                                       # (n, J, C)
+    per_class = logpdf_diag(y[:, None, :] - f_c, var)                  # (..., n, J, C)
+    return _logsumexp(lw + per_class, axis=-1).sum(-1)
 
 
 def ll_independent(pred, y, sig):
@@ -155,12 +216,20 @@ def ll_independent(pred, y, sig):
 
 def ll_block(pred, y, sig, blocks):
     xp = array_module(pred["mean"])
+    fix = pred.get("within_fix")
     total = 0.0
     S, n = pred["dev"].shape[:2]
+    K = y.shape[1]
     for objects in blocks:
         objects = list(objects)
+        Jb = len(objects)
         d = pred["dev"][:, :, objects, :].reshape(S, n, -1)
         cov = xp.einsum("snp,snq->npq", d, d) / (S - 1)
+        if fix is not None:                   # each object's own covariance: within + between classes
+            full = np.zeros((n, Jb, K, Jb, K))
+            ar = np.arange(Jb)
+            full[:, ar, :, ar, :] = np.transpose(fix[:, objects], (1, 0, 2, 3))
+            cov = cov + full.reshape(n, Jb * K, Jb * K)
         var = (sig[objects] ** 2).reshape(-1)
         cov = cov + (np.diag(var) if xp is np else xp.diag(var))[None]
         r = (y[objects][None] - pred["mean"][:, objects]).reshape(n, -1)
@@ -173,8 +242,11 @@ def ll_joint(pred, y, sig):
     S, n = pred["dev"].shape[:2]
     flat = pred["dev"].reshape(S, n, -1)
     U = (np.moveaxis(flat, 0, -1) if xp is np else xp.movedim(flat, 0, -1)) / math.sqrt(S - 1)   # (n, P, S)
-    d = (sig ** 2).reshape(-1)
     r = (y[None] - pred["mean"]).reshape(n, -1)
+    fix = pred.get("within_fix")
+    if fix is not None:
+        return _ll_joint_blocks(U, r, sig, fix)
+    d = (sig ** 2).reshape(-1)
     Ud = U / d[None, :, None]
     A = _eye(xp, S, U)[None] + xp.einsum("nps,npt->nst", U, Ud)
     b = xp.einsum("nps,np->ns", Ud, r)
@@ -190,37 +262,64 @@ def ll_joint(pred, y, sig):
     return -0.5 * (quad + logdet + r.shape[1] * LOG2PI)
 
 
+def _ll_joint_blocks(U, r, sig, fix):
+    """
+    ll_joint with covariance M + U U^T, M block diagonal (one K x K block per object:
+    diag(sig_j^2) + within_fix_j), by the Woodbury identity with M's blocks inverted (numpy).
+    """
+    n, P, S = U.shape
+    J, K = sig.shape
+    M = fix + np.eye(K)[None, None] * (sig ** 2)[None, :, None, :]            # (n, J, K, K)
+    Minv = np.linalg.inv(M)
+    _, logdetM = np.linalg.slogdet(M)
+    Ub = U.reshape(n, J, K, S)
+    rb = r.reshape(n, J, K)
+    MU = np.einsum("njkl,njls->njks", Minv, Ub)
+    A = np.eye(S)[None] + np.einsum("njks,njkt->nst", Ub, MU)
+    b = np.einsum("njks,njk->ns", MU, rb)
+    L = np.linalg.cholesky(A)
+    c = np.linalg.solve(L, b[..., None])[..., 0]
+    quad = np.einsum("njk,njkl,njl->n", rb, Minv, rb) - (c ** 2).sum(1)
+    logdet = logdetM.sum(1) + 2 * np.log(np.diagonal(L, axis1=1, axis2=2)).sum(1)
+    return -0.5 * (quad + logdet + P * LOG2PI)
+
+
 def ll_average(pred, y, sig):
-    xp = array_module(pred["mean"])
-    f = pred["mean"][None] + pred["dev"]
-    ll = logpdf_diag(y[None, None] - f, (sig ** 2)[None, None]).sum(2)     # (S, n)
-    if xp is np:
+    pred = _with_classes(pred)
+    f_c = pred["mean_c"][None] + pred["dev_c"]                       # (S, n, J, C, K)
+    ll = _class_mixture_ll(pred, y, sig, f_c)                        # (S, n)
+    if array_module(ll) is np:
         m = ll.max(0)
-        return m + np.log(np.mean(np.exp(ll - m), 0))
-    return xp.logsumexp(ll, dim=0) - math.log(ll.shape[0])
+        with np.errstate(invalid="ignore"):
+            return m + np.log(np.mean(np.exp(ll - m), 0))
+    return _logsumexp(ll, axis=0) - math.log(ll.shape[0])
 
 
 def ll_realisation(pred, y, sig, s):
-    f = pred["mean"] + pred["dev"][s]
-    return logpdf_diag(y[None] - f, (sig ** 2)[None]).sum(1)
+    pred = _with_classes(pred)
+    return _class_mixture_ll(pred, y, sig, pred["mean_c"] + pred["dev_c"][s])
 
 
 def latent_parts(dev, w):
-    """Error shapes phi (R, n, J, K) and the leftover variance (n, J, K) they do not capture."""
+    """
+    Error shapes phi (R, ...) and the leftover variance (...) they do not capture, from
+    deviations dev (S, ...) (one class's, or a single-class emulator's).
+    """
     xp = array_module(dev)
     S = dev.shape[0]
     w = w if xp is np else xp.as_tensor(w, dtype=dev.dtype)
-    phi = xp.einsum("sr,snik->rnik", w, dev)
+    phi = xp.einsum("sr,s...->r...", w, dev)
     total = (dev ** 2).sum(0) / (S - 1)
     left = total - (phi ** 2).sum(0)
     return phi, (np.maximum(left, 0.0) if xp is np else xp.clamp(left, min=0.0))
 
 
 def ll_latent(pred, y, sig, z, w):
+    pred = _with_classes(pred)
     xp = array_module(pred["mean"])
-    phi, resid = latent_parts(pred["dev"], w)
-    f = pred["mean"] + xp.einsum("nr,rnik->nik", z, phi)
-    return logpdf_diag(y[None] - f, sig[None] ** 2 + resid).sum(1)
+    phi, resid = latent_parts(pred["dev_c"], w)                       # (R, n, J, C, K), (n, J, C, K)
+    f_c = pred["mean_c"] + xp.einsum("nr,rnjck->njck", z, phi)
+    return _class_mixture_ll(pred, y, sig, f_c, extra_var=resid)
 
 
 def latent_basis(dev_ref, scale, R):
@@ -246,9 +345,13 @@ def predictions(emulator, X, realisations: bool = False, n_realisations: int = 1
                 coverage: Optional[float] = None) -> dict:
     """
     Class-mixture predictions (Emulator.class_predictions, class_mixture) for inputs X (n, J, D):
-    mean (n, J, K), cov (n, J, K, K), and with realisations dev (S, n, J, K), the coherent
-    realisations' deviations from their average, each realisation mixed over the classes with
-    the same weights. NaN mean where there is no prediction.
+    mean (n, J, K) and cov (n, J, K, K) of the mixture (within- plus between-class [NR-41]),
+    and the class weights w (n, J, C). With realisations also each class's mean_c
+    (n, J, C, K) and realisation deviations dev_c (S, n, J, C, K) (coherent: realisation s
+    is one function per class), dev = sum_c w_c dev_c (S, n, J, K), and, where more than
+    one class has weight, within_fix (n, J, K, K) = sum_c w_c Cov_s(dev_c) - Cov_s(dev)
+    + sum_c w_c (mu_c - mu)(mu_c - mu)^T, the part of each object's own covariance that
+    dev misses. NaN mean where there is no prediction.
     """
     from .emulator import class_mixture
     X = np.asarray(X, float)
@@ -258,26 +361,50 @@ def predictions(emulator, X, realisations: bool = False, n_realisations: int = 1
                                     n_samples=n_realisations if realisations else 0, rng=seed, warn=False)
     mix = class_mixture(cp)                          # mean and covariance of the class mixture (NR-41)
     K = mix.mean.shape[1]
+    C = mix.weights.shape[1]
     cov = np.where(mix.has_prediction[:, None, None], mix.covariance, 0.0)   # NaN rows: the mean is NaN anyway
-    dev = None
-    if realisations:
-        samples = np.einsum("mc,smck->smk", mix.weights, np.nan_to_num(cp.samples))
-        dev = (samples - samples.mean(0, keepdims=True)).reshape(-1, n, J, K)
-    return {"mean": mix.mean.reshape(n, J, K), "cov": cov.reshape(n, J, K, K), "dev": dev}
+    out = {"mean": mix.mean.reshape(n, J, K), "cov": cov.reshape(n, J, K, K),
+           "w": mix.weights.reshape(n, J, C), "dev": None}
+    if not realisations:
+        return out
+    w = mix.weights                                                  # (m, C); 0 for unused classes
+    used = w > 0
+    mean_c = np.where(used[:, :, None], np.nan_to_num(cp.mean), 0.0)             # (m, C, K)
+    samples = np.where(used[None, :, :, None], np.nan_to_num(cp.samples), 0.0)   # (S, m, C, K)
+    dev_c = samples - samples.mean(0, keepdims=True)
+    dev = np.einsum("mc,smck->smk", w, dev_c)
+    S = dev_c.shape[0]
+    out.update(mean_c=mean_c.reshape(n, J, C, K), dev_c=dev_c.reshape(S, n, J, C, K),
+               dev=dev.reshape(S, n, J, K))
+    several = used.sum(1) > 1
+    if several.any():
+        fix = np.zeros((n * J, K, K))
+        dc, dm, ws = dev_c[:, several], dev[:, several], w[several]
+        within = np.einsum("mc,smck,smcl->mkl", ws, dc, dc) / (S - 1)
+        blended = np.einsum("smk,sml->mkl", dm, dm) / (S - 1)
+        spread = mean_c[several] - mix.mean[several][:, None, :]
+        between = np.einsum("mc,mck,mcl->mkl", ws, spread, spread)
+        fix[several] = within - blended + between
+        out["within_fix"] = fix.reshape(n, J, K, K)
+    return out
 
 
 def predictions_torch(emulator, X, realisations: bool = False, n_realisations: int = 100, seed: int = 0,
                       coverage: Optional[float] = None) -> dict:
-    """predictions() as tensors with gradients (Emulator.torch_predictions: networks without a classifier)."""
+    """predictions() as tensors with gradients (Emulator.torch_predictions: networks without a classifier, so one class)."""
+    import torch
     n, J, D = X.shape
     tp = emulator.torch_predictions(X.reshape(n * J, D), coverage=coverage,
                                     n_samples=n_realisations if realisations else 0, rng=seed)
     K = tp["mean"].shape[1]
-    dev = None
+    mean = tp["mean"].reshape(n, J, K)
+    out = {"mean": mean, "cov": tp["covariance"].reshape(n, J, K, K),
+           "w": torch.ones((n, J, 1), dtype=mean.dtype), "dev": None}
     if realisations:
         s = tp["samples"]
         dev = (s - s.mean(dim=0, keepdim=True)).reshape(-1, n, J, K)
-    return {"mean": tp["mean"].reshape(n, J, K), "cov": tp["covariance"].reshape(n, J, K, K), "dev": dev}
+        out.update(dev=dev, mean_c=mean.unsqueeze(2), dev_c=dev.unsqueeze(3))
+    return out
 
 
 def latent_weights_at(emulator, X, R: int, scale, n_realisations: int = 100, seed: int = 0,
@@ -286,10 +413,13 @@ def latent_weights_at(emulator, X, R: int, scale, n_realisations: int = 100, see
     The latent method's basis weights (n_realisations, R) and captured variance fraction, from
     the realisations at reference inputs X (m, D) (draws from the prior, never the
     observations), each output scaled by `scale` (e.g. the median observational error).
+    With several classes, every class's deviations count, weighted by sqrt(w_c).
     """
     pred = predictions(emulator, np.asarray(X, float)[:, None, :], True, n_realisations, seed, coverage)
     ok = np.all(np.isfinite(pred["mean"][:, 0, :]), axis=1)
-    return latent_basis(pred["dev"][:, ok, 0, :], scale, R)
+    weighted = np.sqrt(pred["w"][ok, 0])[None, :, :, None] * pred["dev_c"][:, ok, 0]    # (S, m, C, K)
+    S, K = weighted.shape[0], weighted.shape[-1]
+    return latent_basis(weighted.reshape(S, -1, K), scale, R)
 
 
 # ----------------------------------------------------------------------
